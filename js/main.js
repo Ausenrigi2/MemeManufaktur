@@ -78,7 +78,13 @@ function buildChrome() {
     el('div', { class: 'wrap' },
       el('a', { class: 'logo', href: '#/spiel' }, el('img', { src: 'favicon.svg', alt: '' }), 'MemeManufaktur'),
       nav,
-      el('button', { class: 'btn btn-sm in-game-leave', type: 'button', 'data-i18n': 'spiel.leave', onclick: () => window.__mmLeaveGame?.() }, t('spiel.leave')),
+      el('button', {
+        class: 'btn btn-sm in-game-leave', type: 'button', 'data-i18n': 'spiel.leave',
+        onclick: () => {
+          if (window.__mmInGame && !confirm(t('spiel.leaveConfirm'))) return;
+          window.__mmLeaveGame?.();
+        },
+      }, t('spiel.leave')),
       langBtns,
     ),
   );
@@ -134,7 +140,7 @@ async function boot() {
   buildChrome();
   try { await Packs.removeBuiltins(); } catch (e) { console.warn('Template-Bereinigung:', e); }
   await ServerAPI.check();
-  try { window.__serverTpls = ServerAPI.available ? await ServerAPI.library() : []; } catch { window.__serverTpls = []; }
+  window.__serverTpls = [];
   route(false);
   window.addEventListener('hashchange', () => route());
   // Re-Render auf derselben Route (z. B. „Nochmal spielen“)

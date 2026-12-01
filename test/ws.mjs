@@ -78,7 +78,8 @@ test('volle Lobby weist neue Spieler:innen mit reason=full ab und meldet max', o
   const host = await connect('room=WSFULL&name=Host&self=H2&token=t1&pub=1&max=2&create=1');
   await waitFor(host, 'roster');
   const guest = await connect('room=WSFULL&name=Guest&self=G2&token=t2');
-  await waitFor(guest, 'roster');
+  const roster = await waitFor(guest, 'roster');
+  assert.equal(roster.max, 2);
 
   const third = await connect('room=WSFULL&name=Third&self=G3&token=t3');
   const rejected = await waitFor(third, 'rejected');
@@ -86,10 +87,7 @@ test('volle Lobby weist neue Spieler:innen mit reason=full ab und meldet max', o
   third.ws.close();
 
   const list = await (await fetch(base + '/api/lobbies')).json();
-  const entry = list.find((l) => l.code === 'WSFULL');
-  assert.ok(entry, 'öffentliche Lobby fehlt');
-  assert.equal(entry.players, 2);
-  assert.equal(entry.max, 2);
+  assert.ok(!list.some((l) => l.code === 'WSFULL'), 'volle Lobby darf nicht gelistet sein');
 
   host.ws.close(); guest.ws.close();
 });
@@ -120,6 +118,69 @@ test('laufende Partie weist unbekannte selfIds ab; Host-Nachrichten sind host-on
   assert.ok(!host.msgs.some((m) => m.type === 'turn'), 'Turn darf nicht an den Host gehen');
 
   host.ws.close(); guest.ws.close();
+});
+
+test('state/rerolled sind gezielt; reroll bindet selfId an den Absender', opts, async () => {
+  const host = await connect('room=WSSTATE&name=Host&self=S1&token=t1&create=1');
+  const hostRoster = await waitFor(host, 'roster');
+  assert.equal(hostRoster.started, false);
+  const guest = await connect('room=WSSTATE&name=Guest&self=S2&token=t2');
+  await waitFor(guest, 'roster');
+  const joined = await waitFor(host, 'joined');
+  assert.equal(joined.started, false);
+  guest.ws.send(JSON.stringify({ type: 'resumed', selfId: 'S1' }));
+  const resumed = await waitFor(host, 'resumed');
+  assert.equal(resumed.selfId, 'S2', 'resumed muss an den Absender gebunden sein');
+  host.ws.send(JSON.stringify({ type: 'start', players: [], cfg: {} }));
+  await waitFor(guest, 'start');
+
+  // Gast darf kein state senden (host-only).
+  guest.ws.send(JSON.stringify({ type: 'state', playerId: 'S2', tick: 1 }));
+  await sleep(100);
+  assert.ok(!guest.msgs.some((m) => m.type === 'state'), 'Gast konnte state senden');
+  assert.ok(!host.msgs.some((m) => m.type === 'state'), 'state darf nicht beim Host landen');
+
+  // Host-state nur an die Zielperson.
+  host.ws.send(JSON.stringify({ type: 'state', playerId: 'S2', tick: 2 }));
+  const state = await waitFor(guest, 'state');
+  assert.equal(state.tick, 2);
+  await sleep(80);
+  assert.ok(!host.msgs.some((m) => m.type === 'state'), 'state darf nicht an den Host gehen');
+
+  // Gast-rerolled wird verworfen (host-only).
+  guest.ws.send(JSON.stringify({ type: 'rerolled', playerId: 'S2', tplKey: 'x' }));
+  await sleep(100);
+  assert.ok(!guest.msgs.some((m) => m.type === 'rerolled'), 'Gast konnte rerolled senden');
+  assert.ok(!host.msgs.some((m) => m.type === 'rerolled'), 'rerolled darf nicht beim Host landen');
+
+  // Host-rerolled nur an die Zielperson.
+  host.ws.send(JSON.stringify({ type: 'rerolled', playerId: 'S2', tplKey: 'builtin_this-is-fine' }));
+  await waitFor(guest, 'rerolled');
+  await sleep(80);
+  assert.ok(!host.msgs.some((m) => m.type === 'rerolled'), 'rerolled darf nicht an den Host gehen');
+
+  // Gast-reroll wird relayed, selfId auf die echte Verbindung umgeschrieben.
+  guest.ws.send(JSON.stringify({ type: 'reroll', selfId: 'S1', tplKey: 'builtin_this-is-fine' }));
+  const reroll = await waitFor(host, 'reroll');
+  assert.equal(reroll.selfId, 'S2');
+  assert.equal(reroll.tplKey, 'builtin_this-is-fine');
+
+  host.ws.close(); guest.ws.close();
+});
+
+test('Host holt sich die Lobby nach kurzem Disconnect zurück', opts, async () => {
+  const host = await connect('room=WSRECLAIM&name=Host&self=RH&token=t1&pub=1&create=1');
+  await waitFor(host, 'roster');
+  const guest = await connect('room=WSRECLAIM&name=Guest&self=RG&token=t2');
+  await waitFor(guest, 'roster');
+  host.ws.close();
+  const left = await waitFor(guest, 'left');
+  assert.equal(left.hostId, 'RG', 'Gast sollte kurzzeitig Host werden');
+  const again = await connect('room=WSRECLAIM&name=Host&self=RH&token=t1&pub=1&create=1');
+  const roster = await waitFor(again, 'roster');
+  assert.equal(roster.hostId, 'RH', 'bekannter Host muss die Lobby zurückholen');
+  await sleep(80);
+  again.ws.close(); guest.ws.close();
 });
 
 test('doppelte Namen im Raum werden eindeutig', opts, async () => {

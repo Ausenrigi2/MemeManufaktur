@@ -46,6 +46,22 @@ test('GET / servt index.html', async () => {
   assert.match(await res.text(), /MemeManufaktur/);
 });
 
+test('GET / ersetzt Open-Graph-Origin durch den Request-Host', async () => {
+  // fetch/undici verwirft einen manuell gesetzten Host-Header – daher http.get.
+  const res = await new Promise((resolve, reject) => {
+    http.get(base + '/', { headers: { Host: 'example.test' } }, (r) => {
+      const chunks = [];
+      r.on('data', (c) => chunks.push(c));
+      r.on('end', () => resolve({ status: r.statusCode, headers: r.headers, body: Buffer.concat(chunks).toString('utf8') }));
+    }).on('error', reject);
+  });
+  assert.equal(res.status, 200);
+  assert.equal(res.headers.vary, 'Accept-Encoding, Host');
+  assert.ok(res.body.includes('http://example.test/assets/icon-512.png'), 'OG-Bild-URL fehlt');
+  assert.ok(res.body.includes('http://example.test/'), 'OG-URL fehlt');
+  assert.ok(!res.body.includes('__MM_ORIGIN__'), 'Platzhalter wurde nicht ersetzt');
+});
+
 test('statische Dateien liefern ETag und antworten mit 304', async () => {
   const first = await fetch(base + '/');
   const etag = first.headers.get('etag');
@@ -82,6 +98,17 @@ test('SVG-Uploads werden abgelehnt (kein Skript im App-Origin)', async () => {
   assert.equal((await fetch(base + `/uploads/${id}`)).status, 404);
 });
 
+test('anonyme shared:false-Uploads landen trotzdem in der geteilten Bibliothek', async () => {
+  const id = 'smoke_anon_shared_' + Math.random().toString(36).slice(2, 8);
+  assert.equal((await post({ id, data: PNG1, shared: false })).status, 200);
+  const lib = await (await fetch(base + '/api/library')).json();
+  const entry = lib.find((x) => x.id === id);
+  assert.ok(entry, 'anonymer Eintrag fehlt');
+  assert.equal(entry.shared, true);
+  assert.equal(entry.public, true);
+  assert.equal((await fetch(base + `/uploads/${id}`)).status, 200);
+});
+
 test('anonyme Uploads dürfen bestehende Einträge nicht überschreiben', async () => {
   const id = 'smoke_anon_' + Math.random().toString(36).slice(2, 8);
   assert.equal((await post({ id, data: PNG1 })).status, 200);
@@ -114,12 +141,13 @@ test('Upload-Roundtrip: Datei + Bibliothekseintrag + korrekt servter Type', asyn
   assert.ok((await img.arrayBuffer()).byteLength > 0);
 });
 
-test('geteilte Uploads sind immutable und antworten mit 304 per ETag', async () => {
+test('geteilte Uploads werden kurz gecacht und antworten mit 304 per ETag', async () => {
   const id = 'smoke_cache_' + Math.random().toString(36).slice(2, 8);
   assert.equal((await post({ id, data: PNG1 })).status, 200);
   const first = await fetch(base + `/uploads/${id}`);
   assert.equal(first.status, 200);
-  assert.match(first.headers.get('cache-control'), /immutable/);
+  assert.match(first.headers.get('cache-control'), /max-age=300/);
+  assert.doesNotMatch(first.headers.get('cache-control'), /immutable/);
   const etag = first.headers.get('etag');
   assert.ok(etag, 'Upload-ETag fehlt');
   const again = await fetch(base + `/uploads/${id}`, { headers: { 'If-None-Match': etag } });
@@ -207,6 +235,7 @@ test('Private Entries: nur für den Eigentümer sichtbar', async () => {
   assert.equal((await getAs(`/uploads/${id}`, a.cookie)).status, 200);
   assert.equal((await getAs(`/uploads/${id}`)).status, 401); // privat braucht Session
   const b = await auth('/api/register', { email: `bob-private-${Date.now()}@test.dev`, password: 'geheim123' });
+  assert.equal((await getAs(`/uploads/${id}`, b.cookie)).status, 403, 'fremder Account darf privates Bild nicht laden');
   assert.equal((await apiPost('/api/vote', { id }, b.cookie)).status, 404, 'fremde private Einträge sind nicht votebar');
 });
 
@@ -231,6 +260,37 @@ test('Quota: zweite Upload über Grenze -> 413', async () => {
   const me = await (await getAs('/api/me', a.cookie)).json();
   assert.ok(me.used >= PNG_BYTES && me.used <= 120, 'used-Berechnung unplausibel');
   assert.equal((await post({ id: 'smoke_q2_' + Math.random().toString(36).slice(2, 8), data: PNG1 }, a.cookie)).status, 413);
+});
+
+test('parallele Uploads überholen die Quota nicht', async () => {
+  const u = await auth('/api/register', { email: `race-${Date.now()}@test.dev`, password: 'geheim123' });
+  const ids = ['smoke_race_a_' + Math.random().toString(36).slice(2, 8), 'smoke_race_b_' + Math.random().toString(36).slice(2, 8)];
+  const results = await Promise.all(ids.map((id) => post({ id, data: PNG1 }, u.cookie)));
+  assert.deepEqual(results.map((r) => r.status).sort((a, b) => a - b), [200, 413]);
+  const me = await (await getAs('/api/me', u.cookie)).json();
+  assert.ok(me.used <= 120, `used ${me.used} überschreitet Quota`);
+});
+
+test('Konto löschen entfernt Besitz, Votes und Session', async () => {
+  const stamp = Date.now();
+  const owner = await auth('/api/register', { email: `del-owner-${stamp}@test.dev`, password: 'geheim123' });
+  const voter = await auth('/api/register', { email: `del-voter-${stamp}@test.dev`, password: 'geheim123' });
+  const id = 'smoke_delacc_' + Math.random().toString(36).slice(2, 8);
+  assert.equal((await post({ id, data: PNG1, shared: true }, owner.cookie)).status, 200);
+  assert.equal((await apiPost('/api/vote', { id }, voter.cookie)).status, 200);
+
+  const delVoter = await fetch(base + '/api/account', { method: 'DELETE', headers: { cookie: voter.cookie } });
+  assert.equal(delVoter.status, 200);
+  assert.equal((await getAs('/api/me', voter.cookie)).status, 401);
+  const lib1 = await (await getAs('/api/library', owner.cookie)).json();
+  assert.deepEqual(lib1.find((x) => x.id === id)?.votes, [], 'Vote des gelöschten Kontos bleibt');
+
+  const delOwner = await fetch(base + '/api/account', { method: 'DELETE', headers: { cookie: owner.cookie } });
+  assert.equal(delOwner.status, 200);
+  assert.equal((await getAs('/api/me', owner.cookie)).status, 401);
+  const lib2 = await (await getAs('/api/library')).json();
+  assert.ok(!lib2.some((x) => x.id === id), 'Eintrag des gelöschten Kontos fehlt noch');
+  assert.equal((await getAs(`/uploads/${id}`)).status, 404, 'Datei des gelöschten Kontos fehlt noch');
 });
 
 test('Voting: Konto nötig, Toggle pro Account, Sortierung nach Stimmen', async () => {

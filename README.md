@@ -19,16 +19,18 @@ A self-hostable **meme party game** — your instance, your design, your data:
   only. Invite code and link are one click away. Every round ends in a review
   with per-meme downloads; the finale packs all memes into one ZIP.
 - 👤 **Accounts (optional)** — sign up with email + password, no verification.
-  Each account gets its own server storage up to **250 MB**; in a LAN match,
-  the host can allow players to attach their own packs.
+  Each account gets its own server storage up to **250 MB**, with shared or
+  private uploads, and can delete itself and its pictures; in a LAN match, the
+  host can allow players to attach their own packs.
 - 🗳️ **Community voting** — upvote memes in the shared library from your
   account (one vote per account, toggleable); the list is sorted by votes.
 - 🌍 **Bilingual DE/EN**, German by default, with localized page titles.
 - 📱 **Installable** — web app manifest and icons; works as a home-screen app
-  when the browser supports it.
+  when the browser supports it. Automatic install promotion needs HTTPS or
+  localhost; on plain LAN HTTP, use “Add to Home Screen”.
 
 No build step, zero dependencies: vanilla ES modules + a zero-dependency
-Node server (≥ 18) that adds static hosting, a shared upload library and a
+Node server (≥ 22) that adds static hosting, a shared upload library and a
 hand-rolled WebSocket relay for LAN games.
 
 | |
@@ -132,17 +134,18 @@ logic runs client-side.
 | --- | --- |
 | Local (browser) | IndexedDB — only you can see them |
 | Server (direct upload) | `MEME_DATA_DIR/uploads/` + index `MEME_DATA_DIR/library.json` (`./data` natively, `/srv/mememanufaktur/data` in Docker); used by the studio and every game |
-| With an account | Server storage per account (up to 250 MB); private entries stay out of the public library and away from anonymous visitors, but signed-in players on the same server can load them by ID for LAN games. Accounts need the Node server |
+| With an account | Server storage per account (up to 250 MB); shared entries are visible to everyone, private entries are visible only to their owner. Accounts need the Node server |
 
-The Packs page has a **“Upload directly to the server”** dropzone. Those
-pictures are immediately part of the shared template pool used by the studio
-and the game. The older “Also save to server” checkbox is still available when
-uploading a local pack. If the server library is empty, the game asks the host
-to upload templates first.
+The Packs page has one **“Upload directly to the server”** dropzone. Signed-in
+users choose **shared** (visible to everyone) or **private** (only they can see
+it); anonymous uploads always go to the shared library. The local pack upload
+stays local. If the server library is empty, the game asks the host to upload
+templates first.
 
 Large images are downscaled to max. 1280 px and re-encoded in the browser
 before upload (GIFs keep their animation). Static files are served with
-Brotli/Gzip, immutable caching for shared uploads and lazy/async image decoding.
+Brotli/Gzip, short-lived caching (images may be replaced) and lazy/async image
+decoding.
 Multi-select uploads are checked against the remaining account quota first and
 continue past individual bad files instead of aborting the whole batch.
 
@@ -216,12 +219,13 @@ rsync) if the host itself can fail.
 | `/api/register` | POST | Create an account (JSON: `email`, `password`; no verification) |
 | `/api/login`, `/api/logout` | POST | Session via `HttpOnly` cookie |
 | `/api/me` | GET | Current user + storage usage |
+| `/api/account` | DELETE | Delete the signed-in account, its uploads and its votes |
 | `/api/library` | GET | Shared templates + your own, sorted by votes (private entries only for their owner) |
 | `/api/vote` | POST | Toggle your upvote on an entry (JSON: `id`; needs a session) |
 | `/api/lobbies` | GET | Open public lobbies (`code`, `name`, `players`) |
 | `/api/upload` | POST | Create/update a template (JSON: `id`, `name`, `mime`, `data` as base64; `shared: true` makes an account upload public) |
 | `/api/library/:id` | DELETE | Remove a template (own entries only by their owner) |
-| `/uploads/:id` | GET | Fetch an uploaded image (session required for private entries) |
+| `/uploads/:id` | GET | Fetch an uploaded image (private entries require their owner’s session) |
 | `/ws?room=CODE&name=NAME&self=ID&pub=1&lobby=NAME` | WS | Game relay — the first connection registers the lobby; join, roster, round state, votes |
 
 Limits: 25 MB per uploaded image, 250 MB per account, 500 MB for the shared
@@ -238,12 +242,13 @@ This is a LAN-first, self-hosted app. A few deliberate guardrails:
   `test/` and the server source are **not** reachable over HTTP.
 - Uploads are accepted only as PNG, JPEG, GIF or WebP, detected by magic bytes.
   SVG uploads are rejected because SVG can execute scripts in the app origin.
-- Private entries are excluded from the public library and require a session;
-  public/shared uploads (the default for the server upload dropzone) are
-  visible to everyone and can be voted on. Do not treat private entries as
-  end-to-end secrets on a shared server.
+- Private entries are excluded from the public library and can only be loaded
+  by their owner. Public/shared uploads are visible to everyone and can be
+  voted on. Do not treat private entries as end-to-end secrets on a shared
+  server.
 - Passwords are hashed with scrypt; sessions are HttpOnly cookies and expire
-  server-side after 30 days.
+  server-side after 30 days. Login, registration, uploads and WebSocket room
+  creation have per-IP rate limits; private lobby codes use 6 characters.
 - There is no built-in TLS. If you expose the instance to the internet, put it
   behind an HTTPS reverse proxy and review the sharing defaults first.
 
@@ -288,6 +293,8 @@ assets/screenshot.png  Home page screenshot (used in this README)
 assets/fonts/          Bundled Bangers/Nunito fonts (OFL)
 test/smoke.mjs         API smoke tests (node:test)
 test/invariants.mjs    i18n, scoring, ZIP and utility invariants
+test/ws.mjs            WebSocket relay tests (Node 22+)
+.github/workflows/     CI: full test suite on Node 22
 data/uploads/          Shared images (created automatically)
 ```
 
@@ -301,10 +308,12 @@ npm test
 ```
 
 Runs the dependency-free suite (`node --test`) against an isolated data
-directory. The smoke tests cover health, static serving, upload round-trips,
-content-type hygiene, deletion, accounts, private visibility, the storage quota,
-voting and lobbies. The invariant tests check DE/EN key parity, scoring, ZIP,
-and the room-code/shuffle helpers.
+directory. Node 22 or newer is required for the WebSocket tests; earlier
+versions skip them. The smoke tests cover health, static serving, upload
+round-trips, content-type hygiene, deletion, accounts, private visibility, the
+storage quota (including parallel uploads), voting and lobbies. The invariant
+tests check DE/EN key parity, scoring, ZIP, and the room-code/shuffle helpers.
+CI runs the full suite on Node 22.
 
 ---
 

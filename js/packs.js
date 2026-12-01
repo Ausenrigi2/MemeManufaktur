@@ -96,9 +96,8 @@ export const Packs = {
     await tx('packs', 'readwrite', (s) => s.delete(id));
   },
   /** Bilder (Date-Objekte) in ein Paket legen */
-  async uploadFiles(files, packId, { shared = false } = {}) {
+  async uploadFiles(files, packId) {
     const results = [];
-    const failed = [];
     let pack = null;
     if (packId) {
       const packs = await this.allPacks();
@@ -111,7 +110,6 @@ export const Packs = {
         id, name: file.name.replace(/\.[^.]+$/, ''), blob: file,
         mime: file.type || 'image/png',
         builtin: false, packId: packId || null,
-        shared: shared || null,
         createdAt: Date.now(),
       };
       await this.addTemplate(meta);
@@ -119,13 +117,8 @@ export const Packs = {
         pack.tplIds.push(id);
         await this.updatePack(pack);
       }
-      if (shared) {
-        try { await ServerAPI.upload({ id, name: meta.name, blob: file, mime: meta.mime, shared: !!shared }); }
-        catch (e) { console.warn('Server-Upload fehlgeschlagen', e); failed.push(meta.name); }
-      }
       results.push(meta);
     }
-    results.failed = failed;
     return results;
   },
 
@@ -134,7 +127,6 @@ export const Packs = {
     for (const p of packs) {
       if (p.tplIds.includes(id)) {
         p.tplIds = p.tplIds.filter((x) => x !== id);
-        p.deleted = [...(p.deleted || []), id]; // damit neuer Pack-Inhalt nicht auf gelocale Einträge zurückkommt
         await this.updatePack(p);
       }
     }
@@ -184,7 +176,11 @@ export const ServerAPI = {
   async post(path, body) {
     const r = await fetch(path, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
     const d = await r.json().catch(() => ({}));
-    if (!r.ok) throw new Error(d.error || String(r.status));
+    if (!r.ok) {
+      const err = new Error(d.error || String(r.status));
+      err.code = d.code;
+      throw err;
+    }
     if (d.user) this.user = d.user;
     return d;
   },
@@ -192,6 +188,17 @@ export const ServerAPI = {
   login(email, password) { return this.post('/api/login', { email, password }); },
   vote(id) { return this.post('/api/vote', { id }); },
   async logout() { await this.post('/api/logout', {}); this.user = null; },
+  async deleteAccount() {
+    const r = await fetch('/api/account', { method: 'DELETE' });
+    const d = await r.json().catch(() => ({}));
+    if (!r.ok) {
+      const err = new Error(d.error || `delete account ${r.status}`);
+      err.code = d.code;
+      throw err;
+    }
+    this.user = null;
+    return d;
+  },
   async lobbies() {
     const r = await fetch('/api/lobbies', { cache: 'no-store' });
     if (!r.ok) throw new Error('lobbies');
@@ -218,6 +225,7 @@ export const ServerAPI = {
     if (!r.ok) {
       const err = new Error(d.error || `upload ${r.status}`);
       err.status = r.status;
+      err.code = d.code;
       throw err;
     }
     return d;

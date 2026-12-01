@@ -19,13 +19,48 @@ export function openStudio(params = {}) {
   const app = document.getElementById('app');
   app.innerHTML = '';
 
-  const canvas = el('canvas', { width: 640, height: 640, 'aria-label': 'Meme-Vorschau' });
+  const canvas = el('canvas', { width: 640, height: 640, 'aria-label': t('studio.canvas') });
   const mc = new MemeCanvas(canvas);
   mc.bindPointer();
-  mc.onChange = () => syncPanelFromLayer();
+  mc.onChange = () => { syncPanelFromLayer(); scheduleDraft(); };
 
   let activeTplId = null;
   let thumbUrls = [];
+  let serverShown = 200;
+  let draftTimer = 0;
+  let hydrating = false;
+  const DRAFT_KEY = 'mm_studio_draft';
+
+  function readDraft() {
+    try {
+      const v = JSON.parse(localStorage.getItem(DRAFT_KEY) || 'null');
+      if (!v || typeof v.tplId !== 'string' || !Array.isArray(v.layers)) return null;
+      return v;
+    } catch { return null; }
+  }
+  function saveDraftNow() {
+    if (!activeTplId || hydrating) return;
+    try {
+      localStorage.setItem(DRAFT_KEY, JSON.stringify({
+        tplId: activeTplId,
+        zoom: mc.zoom,
+        flip: mc.flip,
+        rot: mc.rot,
+        filters: { ...mc.filters },
+        layers: mc.layers.map((l) => ({
+          text: l.text, x: l.x, y: l.y, fontSize: l.fontSize, font: l.font,
+          color: l.color, strokeColor: l.strokeColor, strokeWidth: l.strokeWidth,
+          highlight: l.highlight, highlightColor: l.highlightColor,
+          align: l.align, uppercase: l.uppercase,
+        })),
+      }));
+    } catch { /* Speicher voll/gesperrt – dann eben kein Entwurf */ }
+  }
+  function scheduleDraft() {
+    if (!activeTplId || hydrating) return;
+    clearTimeout(draftTimer);
+    draftTimer = setTimeout(saveDraftNow, 400);
+  }
 
   function revokeThumbs() {
     for (const url of thumbUrls) URL.revokeObjectURL(url);
@@ -151,10 +186,20 @@ export function openStudio(params = {}) {
     }
 
     if (ServerAPI.available && window.__serverTpls?.length) {
+      // Große Bibliothek nicht komplett als DOM und Bilder aufbauen.
+      const server = window.__serverTpls;
+      const page = server.slice(0, serverShown);
       const group = el('optgroup', { label: t('pakete.serverTitle') });
-      for (const s of window.__serverTpls) group.append(el('option', { value: `srv:${s.id}` }, s.name));
+      for (const s of page) group.append(el('option', { value: `srv:${s.id}` }, s.name));
       tplSelect.append(group);
-      galleryGroups.append(makeGalleryGroup(t('pakete.serverTitle'), window.__serverTpls.map(makeServerTile)));
+      const serverGroup = makeGalleryGroup(t('pakete.serverTitle'), page.map(makeServerTile));
+      if (server.length > page.length) {
+        serverGroup.append(el('button', {
+          class: 'btn btn-sm', type: 'button',
+          onclick: () => { serverShown += 200; refreshTemplates(); },
+        }, t('pakete.loadMore')));
+      }
+      galleryGroups.append(serverGroup);
       groups++;
     }
 
@@ -168,6 +213,7 @@ export function openStudio(params = {}) {
 
   async function loadTemplate(id) {
     if (!id) return false;
+    hydrating = true;
     try {
       let blob; let name = id;
       if (id.startsWith('srv:')) {
@@ -191,6 +237,8 @@ export function openStudio(params = {}) {
       console.error(e);
       toast('⚠️ ' + e.message);
       return false;
+    } finally {
+      hydrating = false;
     }
   }
 
@@ -203,10 +251,55 @@ export function openStudio(params = {}) {
     syncPanelFromLayer();
   }
 
+  function restoreDraft(draft) {
+    hydrating = true;
+    try {
+      mc.rot = Math.max(0, Math.min(3, Number(draft.rot) || 0));
+      mc.flip = !!draft.flip;
+      mc.zoom = Math.min(2.5, Math.max(1, Number(draft.zoom) || 1));
+      const f = draft.filters || {};
+      const sat = Number(f.saturate);
+      mc.filters = {
+        brightness: Math.min(200, Math.max(40, Number(f.brightness) || 100)),
+        contrast: Math.min(200, Math.max(40, Number(f.contrast) || 100)),
+        saturate: Number.isFinite(sat) ? Math.min(250, Math.max(0, sat)) : 100,
+      };
+      mc._recomputeSize();
+      mc.layers = [];
+      mc.selectedId = null;
+      for (const l of draft.layers) {
+        if (!l) continue;
+        mc.addLayer({
+          text: String(l.text || ''), x: Number(l.x), y: Number(l.y),
+          fontSize: Number(l.fontSize), font: l.font, color: l.color,
+          strokeColor: l.strokeColor, strokeWidth: Number(l.strokeWidth),
+          highlight: !!l.highlight, highlightColor: l.highlightColor,
+          align: l.align, uppercase: !!l.uppercase,
+        });
+      }
+      mc.selectedId = null;
+      mc.render();
+    } finally {
+      hydrating = false;
+    }
+    syncPanelFromLayer();
+    zoomRange.value = String(Math.round(mc.zoom * 100));
+    zoomValue.textContent = `${zoomRange.value}%`;
+    brightRange.value = String(mc.filters.brightness);
+    contrastRange.value = String(mc.filters.contrast);
+    satRange.value = String(mc.filters.saturate);
+    flipBtn.setAttribute('aria-pressed', String(mc.flip));
+  }
+
   async function useLocalImage(file) {
-    await mc.setImage(file, file.name);
-    resetImageControls();
-    resetDefaultLayers();
+    hydrating = true;
+    try {
+      await mc.setImage(file, file.name);
+      resetImageControls();
+      resetDefaultLayers();
+    } finally {
+      hydrating = false;
+    }
     tplSelect.value = '';
     markActiveTemplate(null);
   }
@@ -260,16 +353,16 @@ export function openStudio(params = {}) {
   }
 
   // ---------- Text-Panel ----------
-  const txtInput = el('textarea', { rows: 3, placeholder: 'Dein Text …' });
-  const fontSelect = el('select');
+  const txtInput = el('textarea', { id: 'studio-text', rows: 3, placeholder: t('studio.textPlaceholder') });
+  const fontSelect = el('select', { id: 'studio-font' });
   for (const [k, v] of Object.entries(FONTS)) fontSelect.append(el('option', { value: k }, v.label));
-  const sizeRange = el('input', { type: 'range', min: 10, max: 240, value: 70 });
-  const colorInput = el('input', { type: 'color', value: '#ffffff' });
-  const strokeColorInput = el('input', { type: 'color', value: '#000000' });
-  const strokeWRange = el('input', { type: 'range', min: 0, max: 24, value: 8 });
+  const sizeRange = el('input', { id: 'studio-size', type: 'range', min: 10, max: 240, value: 70 });
+  const colorInput = el('input', { id: 'studio-color', type: 'color', value: '#ffffff' });
+  const strokeColorInput = el('input', { id: 'studio-stroke-color', type: 'color', value: '#000000' });
+  const strokeWRange = el('input', { id: 'studio-stroke-width', type: 'range', min: 0, max: 24, value: 8 });
   const hlCheck = el('input', { type: 'checkbox' });
-  const hlColor = el('input', { type: 'color', value: '#FFC93C' });
-  const alignSelect = el('select');
+  const hlColor = el('input', { type: 'color', value: '#FFC93C', 'aria-label': t('studio.highlightColor') });
+  const alignSelect = el('select', { id: 'studio-align' });
   alignSelect.append(el('option', { value: 'center' }, t('studio.alignC')));
   alignSelect.append(el('option', { value: 'left' }, t('studio.alignL')));
   alignSelect.append(el('option', { value: 'right' }, t('studio.alignR')));
@@ -338,9 +431,9 @@ export function openStudio(params = {}) {
   // ---------- Bild-Panel + Bühnen-Toolbar ----------
   const zoomRange = el('input', { type: 'range', min: 100, max: 250, value: 100, id: 'studio-zoom', 'aria-label': t('studio.zoom') });
   const zoomValue = el('output', { class: 'stage-zoom-val', for: 'studio-zoom' }, '100%');
-  const brightRange = el('input', { type: 'range', min: 40, max: 200, value: 100 });
-  const contrastRange = el('input', { type: 'range', min: 40, max: 200, value: 100 });
-  const satRange = el('input', { type: 'range', min: 0, max: 250, value: 100 });
+  const brightRange = el('input', { id: 'studio-brightness', type: 'range', min: 40, max: 200, value: 100 });
+  const contrastRange = el('input', { id: 'studio-contrast', type: 'range', min: 40, max: 200, value: 100 });
+  const satRange = el('input', { id: 'studio-saturation', type: 'range', min: 0, max: 250, value: 100 });
   const flipBtn = el('button', { class: 'btn btn-sm', type: 'button', 'aria-pressed': 'false' }, '⇋ ' + t('studio.flip'));
   const rotBtn = el('button', { class: 'btn btn-sm', type: 'button' }, '⟳ ' + t('studio.rotate'));
   const resetBtn = el('button', { class: 'btn btn-sm', type: 'button' }, '↺ ' + t('studio.reset'));
@@ -349,10 +442,11 @@ export function openStudio(params = {}) {
     mc.zoom = zoomRange.value / 100;
     zoomValue.textContent = `${zoomRange.value}%`;
     mc.render();
+    scheduleDraft();
   });
-  brightRange.addEventListener('input', () => { mc.filters.brightness = Number(brightRange.value); mc.render(); });
-  contrastRange.addEventListener('input', () => { mc.filters.contrast = Number(contrastRange.value); mc.render(); });
-  satRange.addEventListener('input', () => { mc.filters.saturate = Number(satRange.value); mc.render(); });
+  brightRange.addEventListener('input', () => { mc.filters.brightness = Number(brightRange.value); mc.render(); scheduleDraft(); });
+  contrastRange.addEventListener('input', () => { mc.filters.contrast = Number(contrastRange.value); mc.render(); scheduleDraft(); });
+  satRange.addEventListener('input', () => { mc.filters.saturate = Number(satRange.value); mc.render(); scheduleDraft(); });
   function resetImageControls() {
     zoomRange.value = 100; zoomValue.textContent = '100%';
     brightRange.value = 100; contrastRange.value = 100; satRange.value = 100;
@@ -362,12 +456,14 @@ export function openStudio(params = {}) {
     mc.flip = !mc.flip;
     flipBtn.setAttribute('aria-pressed', String(mc.flip));
     mc.render();
+    scheduleDraft();
   });
   rotBtn.addEventListener('click', () => {
     mc.rot = (mc.rot + 1) % 4;
     mc._recomputeSize();
     syncPanelFromLayer();
     mc.render();
+    scheduleDraft();
   });
   resetBtn.addEventListener('click', () => {
     mc.zoom = 1; mc.flip = false; mc.rot = 0;
@@ -376,6 +472,7 @@ export function openStudio(params = {}) {
     brightRange.value = 100; contrastRange.value = 100; satRange.value = 100;
     flipBtn.setAttribute('aria-pressed', 'false');
     mc._recomputeSize(); mc.render();
+    scheduleDraft();
   });
 
   const stageToolbar = el('div', { class: 'stage-toolbar', role: 'toolbar', 'aria-label': t('studio.toolbar') },
@@ -388,10 +485,10 @@ export function openStudio(params = {}) {
   );
 
   // ---------- Export ----------
-  const fmtSelect = el('select');
+  const fmtSelect = el('select', { id: 'studio-format' });
   fmtSelect.append(el('option', { value: 'image/png' }, 'PNG'));
   fmtSelect.append(el('option', { value: 'image/jpeg' }, 'JPEG'));
-  const qRange = el('input', { type: 'range', min: 50, max: 98, value: 92 });
+  const qRange = el('input', { id: 'studio-quality', type: 'range', min: 50, max: 98, value: 92 });
   const dlBtn = el('button', { class: 'btn btn-primary', type: 'button' }, '⬇ ' + t('studio.download'));
   const cpBtn = el('button', { class: 'btn', type: 'button' }, '⧉ ' + t('studio.copy'));
 
@@ -406,7 +503,7 @@ export function openStudio(params = {}) {
       const blob = await mc.toBlob('image/png');
       await navigator.clipboard.write([new ClipboardItem({ 'image/png': blob })]);
       toast(t('studio.copied'));
-    } catch { toast('Kopieren nicht möglich – nutze „Herunterladen“'); }
+    } catch { toast(t('studio.copyFailed')); }
   });
 
   // Hauptaktion ohne Scrollen erreichbar: Download direkt an der Bühne.
@@ -448,9 +545,24 @@ export function openStudio(params = {}) {
     });
   }
 
+  const onBeforeUnload = (e) => {
+    if (activeTplId) {
+      saveDraftNow();
+      return;
+    }
+    if (mc.layers.some((l) => String(l.text || '').trim())) {
+      e.preventDefault();
+      e.returnValue = '';
+    }
+  };
+  window.addEventListener('beforeunload', onBeforeUnload);
+
   const abort = new AbortController();
   document.addEventListener('keydown', onKey, { signal: abort.signal });
   function cleanup() {
+    clearTimeout(draftTimer);
+    saveDraftNow();
+    window.removeEventListener('beforeunload', onBeforeUnload);
     abort.abort();
     revokeThumbs();
     mc.destroy();
@@ -475,33 +587,33 @@ export function openStudio(params = {}) {
           layerList,
           el('p', { class: 'studio-keys' }, t('studio.keys')),
           el('h3', {}, t('studio.text')),
-          el('label', {}, t('studio.content')), txtInput,
+          el('label', { for: 'studio-text' }, t('studio.content')), txtInput,
           el('div', { class: 'fieldrow', style: 'margin-top:12px' },
-            el('div', { class: 'grow' }, el('label', {}, t('studio.font')), fontSelect),
-            el('div', {}, el('label', {}, t('studio.size')), sizeRange),
+            el('div', { class: 'grow' }, el('label', { for: 'studio-font' }, t('studio.font')), fontSelect),
+            el('div', {}, el('label', { for: 'studio-size' }, t('studio.size')), sizeRange),
           ),
           el('div', { class: 'fieldrow' },
-            el('div', {}, el('label', {}, t('studio.color')), colorInput),
-            el('div', {}, el('label', {}, t('studio.strokeW')), strokeWRange),
-            el('div', {}, el('label', {}, t('studio.stroke')), strokeColorInput),
+            el('div', {}, el('label', { for: 'studio-color' }, t('studio.color')), colorInput),
+            el('div', {}, el('label', { for: 'studio-stroke-width' }, t('studio.strokeW')), strokeWRange),
+            el('div', {}, el('label', { for: 'studio-stroke-color' }, t('studio.stroke')), strokeColorInput),
           ),
           el('div', { class: 'fieldrow' },
-            el('div', { style: 'display:flex;gap:8px;align-items:center' }, hlCheck, el('span', {}, t('studio.highlight'))),
+            el('label', { style: 'display:flex;gap:8px;align-items:center' }, hlCheck, el('span', {}, t('studio.highlight'))),
             hlColor,
           ),
           el('div', { class: 'fieldrow' },
-            el('div', { class: 'grow' }, el('label', {}, t('studio.align')), alignSelect),
+            el('div', { class: 'grow' }, el('label', { for: 'studio-align' }, t('studio.align')), alignSelect),
             el('label', { style: 'display:flex;gap:8px;align-items:center;margin:0' }, upperCheck, t('studio.upper')),
           ),
           el('div', { style: 'display:flex;gap:8px' }, autoFitBtn),
           el('h3', {}, t('studio.image')),
-          el('div', { class: 'fieldrow' }, el('div', {}, el('label', {}, t('studio.bright')), brightRange)),
-          el('div', { class: 'fieldrow' }, el('div', {}, el('label', {}, t('studio.contrast')), contrastRange)),
-          el('div', { class: 'fieldrow' }, el('div', {}, el('label', {}, t('studio.saturate')), satRange)),
+          el('div', { class: 'fieldrow' }, el('div', {}, el('label', { for: 'studio-brightness' }, t('studio.bright')), brightRange)),
+          el('div', { class: 'fieldrow' }, el('div', {}, el('label', { for: 'studio-contrast' }, t('studio.contrast')), contrastRange)),
+          el('div', { class: 'fieldrow' }, el('div', {}, el('label', { for: 'studio-saturation' }, t('studio.saturate')), satRange)),
           el('h3', {}, t('studio.export')),
           el('div', { class: 'fieldrow' },
-            el('div', { class: 'grow' }, el('label', {}, t('studio.format')), fmtSelect),
-            el('div', {}, el('label', {}, t('studio.quality')), qRange),
+            el('div', { class: 'grow' }, el('label', { for: 'studio-format' }, t('studio.format')), fmtSelect),
+            el('div', {}, el('label', { for: 'studio-quality' }, t('studio.quality')), qRange),
           ),
           el('div', { style: 'display:flex;gap:10px;flex-wrap:wrap;margin-top:6px' }, dlBtn, cpBtn),
         ),
@@ -521,15 +633,21 @@ export function openStudio(params = {}) {
   // Init
   (async () => {
     await refreshTemplates();
+    const draft = readDraft();
     let initial = params.template || null;
+    if (!initial && draft?.tplId) initial = draft.tplId;
     if (!initial && ServerAPI.available && window.__serverTpls?.length) {
       initial = `srv:${window.__serverTpls[0].id}`;
     }
     if (!initial) initial = [...tplSelect.options].find((o) => o.value)?.value || null;
-    if (!initial || !(await loadTemplate(initial))) {
-      // Leere Leinwand als Fallback
+    const loaded = initial ? await loadTemplate(initial) : false;
+    if (!loaded) {
+      // Entwurf nicht löschen: Netzwerk-/Sessionfehler sollen ihn nicht wegwerfen.
       await mc.setImage(new Blob(['<svg xmlns="http://www.w3.org/2000/svg" width="640" height="640"><rect width="640" height="640" fill="#FFC93C"/></svg>'], { type: 'image/svg+xml' }));
       resetDefaultLayers();
+    } else if (draft && draft.tplId === initial) {
+      restoreDraft(draft);
+      toast(t('studio.draftRestored'));
     }
     tplSelect.addEventListener('change', () => { if (tplSelect.value) loadTemplate(tplSelect.value); });
   })();

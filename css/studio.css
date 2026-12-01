@@ -48,7 +48,7 @@
 }
 .tpl-tile:hover { transform: translate(-1px, -1px); box-shadow: 3px 3px 0 var(--ink); }
 .tpl-tile:active { transform: translate(1px, 1px); box-shadow: 1px 1px 0 var(--ink); }
-.tpl-tile[aria-pressed="true"] { outline: 3px solid var(--yellow); outline-offset: 1px; }
+.tpl-tile[aria-pressed="true"] { outline: 3px solid var(--yellow); outline-offset: 1px; box-shadow: 0 0 0 4px var(--ink); }
 
 /* Zufall + Upload als Kacheln */
 .gallery-grid-quick .tpl-action { aspect-ratio: auto; min-height: 68px; }

@@ -23,11 +23,11 @@ test('kein i18n-Wert ist leer', () => {
   }
 });
 
-test('roomCode liefert 4 Zeichen aus A-Z/2-9 ohne problematische Zeichen', () => {
+test('roomCode liefert 6 Zeichen aus A-Z/2-9 ohne problematische Zeichen', () => {
   for (let i = 0; i < 500; i++) {
     const code = roomCode();
-    assert.equal(code.length, 4, `falsche Länge: ${code}`);
-    assert.match(code, /^[A-Z2-9]{4}$/, `unerlaubte Zeichen: ${code}`);
+    assert.equal(code.length, 6, `falsche Länge: ${code}`);
+    assert.match(code, /^[A-Z2-9]{6}$/, `unerlaubte Zeichen: ${code}`);
     assert.doesNotMatch(code, /[ILO01]/, `problematisches Zeichen: ${code}`);
   }
 });

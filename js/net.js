@@ -4,8 +4,8 @@ import { uid } from './lib.js';
 export class Room {
   constructor(code, name, opts = {}) {
     this.code = code.toUpperCase();
-    this.selfId = uid('ply');
-    this.token = uid('rtk');
+    this.selfId = opts.selfId || uid('ply');
+    this.token = opts.token || uid('rtk');
     this.name = name;
     this.lobby = opts.lobby || '';
     this.pub = !!opts.pub;
@@ -78,7 +78,6 @@ export class Room {
   close() {
     this._manualClose = true;
     clearTimeout(this._reconnect);
-    try { this.send({ type: 'leave', selfId: this.selfId }); } catch {}
-    setTimeout(() => { try { this.ws?.close(); } catch {} }, 300);
+    try { this.ws?.close(); } catch {}
   }
 }

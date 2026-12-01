@@ -121,6 +121,23 @@ function preloadTemplates(keys = []) {
 
 function clearTplCache() { tplCache.clear(); }
 
+// Ein Reload ist auf Handys normal: Identität und Raum kurzzeitig merken,
+// damit Gäste wieder reinfinden und der Host die Runde sauber abbrechen kann.
+const ROOM_SESSION_KEY = 'mm_room';
+function readRoomSession() {
+  try {
+    const v = JSON.parse(sessionStorage.getItem(ROOM_SESSION_KEY) || 'null');
+    if (!v || !/^[A-Z0-9]{6}$/.test(String(v.code)) || !v.selfId || !v.token) return null;
+    return v;
+  } catch { return null; }
+}
+function saveRoomSession(v) {
+  try { sessionStorage.setItem(ROOM_SESSION_KEY, JSON.stringify(v)); } catch {}
+}
+function clearRoomSession() {
+  try { sessionStorage.removeItem(ROOM_SESSION_KEY); } catch {}
+}
+
 const blobToDataUrl = (blob) => new Promise((resolve, reject) => {
   const fr = new FileReader();
   fr.onload = () => resolve(fr.result);
@@ -132,7 +149,7 @@ const blobToDataUrl = (blob) => new Promise((resolve, reject) => {
 // Lokale Templates müssen durch den WebSocket; nur kleine GIFs bleiben GIF.
 // Größere GIFs gehen als kompaktes JPEG raus, damit Handys nicht ewig laden.
 const GIF_WS_LIMIT = 2 * 1024 * 1024;
-const REVIEW_WIDTH = 720; // reicht für die Review-Karten und hält die Nachricht klein
+const REVIEW_WIDTH = 360; // Review-Karten und Finale; hält auch 30 Spieler unter dem WS-Limit
 async function guestTemplatePayload(tpl, gifBudget = GIF_WS_LIMIT) {
   if (tpl.blob?.type === 'image/gif' && tpl.blob.size <= Math.min(GIF_WS_LIMIT, gifBudget)) {
     return { data: await blobToDataUrl(tpl.blob), gifBytes: tpl.blob.size };
@@ -191,18 +208,24 @@ export async function openLobby(container) {
   const savedName = LS.get('playerName', '');
   const guestName = () => savedName || 'Gast_' + Math.floor(Math.random() * 900 + 100);
   const wantsCode = new URLSearchParams(location.hash.split('?')[1] || '').get('code');
+  const storedRoom = readRoomSession();
 
-  // Einladungslink (#/spiel?code=XXXX): erst Name, dann direkt in die Lobby.
+  // Einladungslink (#/spiel?code=XXXXXX): erst Name, dann direkt in die Lobby.
   if (wantsCode) {
-    const code = String(wantsCode).toUpperCase().replace(/[^A-Z0-9]/g, '').slice(0, 4);
-    const nameInput = el('input', { type: 'text', name: 'name', autocomplete: 'name', maxlength: 40, value: guestName() });
+    const code = String(wantsCode).toUpperCase().replace(/[^A-Z0-9]/g, '').slice(0, 6);
+    // Reload derselben Runde: mit gemerkter Identität direkt wieder rein.
+    if (storedRoom?.code === code) {
+      enterLobby({ code, host: !!storedRoom.host, name: storedRoom.name, resume: storedRoom });
+      return;
+    }
+    const nameInput = el('input', { id: 'player-name', type: 'text', name: 'name', autocomplete: 'name', maxlength: 40, value: guestName() });
     const statusEl = el('p', { class: 'panel-note', 'aria-live': 'polite', hidden: true });
     let joining = false;
     async function submit(e) {
       e?.preventDefault();
       const name = nameInput.value.trim();
       if (!name) { toast(t('spiel.yourName')); return; }
-      if (!/^[A-Z0-9]{4}$/.test(code)) { toast(t('lobby.codeBad')); return; }
+      if (!/^[A-Z0-9]{6}$/.test(code)) { toast(t('lobby.codeBad')); return; }
       if (joining) return;
       joining = true;
       LS.set('playerName', name);
@@ -213,7 +236,7 @@ export async function openLobby(container) {
         el('h2', {}, '🎉 ' + t('spiel.invite.joinTitle')),
         el('p', { class: 'lobby-hint' }, t('spiel.invite.joinLead', { code })),
         el('form', { onsubmit: submit },
-          el('label', {}, t('spiel.yourName')),
+          el('label', { for: 'player-name' }, t('spiel.yourName')),
           nameInput,
           el('div', { class: 'lobby-actions' },
             el('button', { class: 'btn btn-primary', type: 'submit' }, '🚀 ' + t('spiel.invite.join')),
@@ -226,9 +249,9 @@ export async function openLobby(container) {
     return;
   }
 
-  const nameInput = el('input', { type: 'text', name: 'name', autocomplete: 'name', maxlength: 40, value: guestName() });
-  const lobbyInput = el('input', { type: 'text', name: 'lobby', placeholder: t('lobby.name') });
-  const codeInput = el('input', { type: 'text', name: 'code', maxlength: 4, 'aria-label': t('lobby.byCode') });
+  const nameInput = el('input', { id: 'player-name', type: 'text', name: 'name', autocomplete: 'name', maxlength: 40, value: guestName() });
+  const lobbyInput = el('input', { id: 'lobby-name', type: 'text', name: 'lobby', placeholder: t('lobby.name') });
+  const codeInput = el('input', { type: 'text', name: 'code', maxlength: 6, 'aria-label': t('lobby.byCode') });
   const statusEl = el('p', { class: 'panel-note', 'aria-live': 'polite', hidden: true });
   let poll = null;
   let entering = false;
@@ -256,7 +279,7 @@ export async function openLobby(container) {
 
   function joinByCode() {
     const code = codeInput.value.trim().toUpperCase();
-    if (!/^[A-Z0-9]{4}$/.test(code)) { toast(t('lobby.codeBad')); return; }
+    if (!/^[A-Z0-9]{6}$/.test(code)) { toast(t('lobby.codeBad')); return; }
     join(code, {});
   }
   codeInput.addEventListener('keydown', (e) => { if (e.key === 'Enter') joinByCode(); });
@@ -269,7 +292,7 @@ export async function openLobby(container) {
     if (!list.length) { listWrap.append(el('p', { class: 'panel-note', style: 'margin:0' }, t('lobby.noOpen'))); return; }
     for (const l of list) {
       listWrap.append(el('div', { class: 'lobby-row' },
-        el('span', {}, (l.name || l.code) + ' · ' + t('lobby.playersIn', { n: l.players })),
+        el('span', {}, (l.name || l.code) + ' · ' + t('lobby.playersInMax', { n: l.players, max: l.max })),
         el('button', { class: 'btn btn-sm btn-blue', type: 'button', onclick: () => join(l.code, { pub: true }) }, '→ ' + t('lobby.join')),
       ));
     }
@@ -293,8 +316,30 @@ export async function openLobby(container) {
     );
   }
 
+  let resumeCard = null;
+  if (storedRoom) {
+    resumeCard = el('div', { class: 'card', style: 'max-width:560px;margin:18px auto 0' },
+      el('h2', {}, '↩️ ' + t('spiel.resumeTitle')),
+      el('p', { class: 'lobby-hint' }, t('spiel.resumeLead', { code: storedRoom.code })),
+      el('div', { class: 'lobby-actions' },
+        el('button', {
+          class: 'btn btn-primary', type: 'button',
+          onclick: () => {
+            clearInterval(poll);
+            enterLobby({ code: storedRoom.code, host: !!storedRoom.host, name: storedRoom.name, resume: storedRoom });
+          },
+        }, '▶ ' + t('spiel.resume')),
+        el('button', {
+          class: 'btn', type: 'button',
+          onclick: () => { clearRoomSession(); resumeCard.remove(); },
+        }, t('spiel.resumeDiscard')),
+      ),
+    );
+  }
+
   container.append(
     el('div', { class: 'wrap home' },
+      resumeCard,
       el('section', { class: 'home-hero' },
         el('span', { class: 'kicker' }, '🎉 ' + t('home.kicker')),
         el('h1', { html: t('home.title') }),
@@ -303,8 +348,8 @@ export async function openLobby(container) {
       el('details', { class: 'home-setup' },
         el('summary', {}, '👤 ' + t('home.setup')),
         el('div', { class: 'home-fields' },
-          el('div', {}, el('label', {}, t('spiel.yourName')), nameInput),
-          el('div', {}, el('label', {}, t('home.lobbyName')), lobbyInput),
+          el('div', {}, el('label', { for: 'player-name' }, t('spiel.yourName')), nameInput),
+          el('div', {}, el('label', { for: 'lobby-name' }, t('home.lobbyName')), lobbyInput),
         ),
       ),
       el('div', { class: 'play-grid' },
@@ -349,15 +394,24 @@ export async function openLobby(container) {
   poll = setInterval(() => { if (!listWrap.isConnected) return clearInterval(poll); renderLobbies(); }, 5000);
 }
 
-function enterLobby({ code, host, name, statusEl, lobby, pub }) {
+function enterLobby({ code, host, name, statusEl, lobby, pub, resume }) {
   return new Promise((resolve) => {
     const app = document.getElementById('app');
-    const room = new Room(code, name, { lobby, pub, create: !!host });
+    const gameHash = location.hash;
+    const room = new Room(code, name, {
+      lobby, pub, create: !!host,
+      selfId: resume?.selfId, token: resume?.token,
+    });
+    saveRoomSession({ code, name, host: !!host, selfId: room.selfId, token: room.token });
     const players = new Map(); // selfId -> name
     let myId = room.selfId;
     let hostId = host ? myId : null;
     let leftGame = false;
     let startedFlag = false; // true sobald „start“ im Raum angekommen ist
+    let hostAbortedResume = false;
+    const gonePlayers = new Set(); // Host: nach einem echten Disconnect auf Wiederkehr warten
+    const lastResume = new Map(); // Host: Resume-Spam pro Spieler begrenzen
+    let maxPlayers = 12;
     let ownKeys = []; // eigene Server-Keys dieser Person ('srv:...')
     lanState.room = room;
     clearTplCache();
@@ -402,7 +456,7 @@ function enterLobby({ code, host, name, statusEl, lobby, pub }) {
             }, '🔗 ' + t('spiel.invite.copy')),
           ),
         ),
-        el('label', {}, t('spiel.players')),
+        el('label', {}, `${t('spiel.players')} · ${t('lobby.playersInMax', { n: players.size, max: maxPlayers })}`),
         chipsWrap,
       );
       chipsWrap.innerHTML = '';
@@ -420,6 +474,7 @@ function enterLobby({ code, host, name, statusEl, lobby, pub }) {
             title: canStart ? null : t('spiel.lobby.needPlayers'),
             onclick: () => startFromLobby(),
           }, '🚀 ' + t('spiel.start')),
+          el('a', { class: 'btn', href: '#/pakete', target: '_blank', rel: 'noopener' }, '⬆ ' + t('studio.uploadTemplates')),
           el('button', { class: 'btn', type: 'button', onclick: () => leave() }, '← ' + t('spiel.final.home')),
         ));
         if (!canStart) lobbyCard.append(el('p', { class: 'lobby-hint', role: 'status' }, '⏳ ' + t('spiel.lobby.needPlayers')));
@@ -440,6 +495,7 @@ function enterLobby({ code, host, name, statusEl, lobby, pub }) {
 
     // Setup-Formular für Host in der Lobby
     let cfg = { mode: 'random', relaxed: false, rounds: 3, timeSec: 90, ownPacks: false, autoNext: false };
+    let maxSel = null;
     function setupControls() {
       const g = el('div', { class: 'card', style: 'max-width:560px;margin:14px auto' });
       const set = (k, v) => { cfg[k] = v; };
@@ -456,10 +512,16 @@ function enterLobby({ code, host, name, statusEl, lobby, pub }) {
       radios.querySelectorAll('input').forEach((r) => r.addEventListener('change', () => set('mode', radios.querySelector('input:checked').value)));
       const rel = el('input', { type: 'checkbox' });
       rel.addEventListener('change', () => set('relaxed', rel.checked));
-      const roundsSel = el('select', {}, ...[1, 2, 3, 4, 5, 6, 7, 8].map((n) => el('option', { value: n, ...(n === 3 ? { selected: '' } : {}) }, String(n))));
+      const roundsSel = el('select', { id: 'lobby-rounds' }, ...[1, 2, 3, 4, 5, 6, 7, 8].map((n) => el('option', { value: n, ...(n === 3 ? { selected: '' } : {}) }, String(n))));
       roundsSel.addEventListener('change', () => set('rounds', Number(roundsSel.value) || 3));
-      const timeSel = el('select', {}, ...[45, 60, 90, 120].map((n) => el('option', { value: n, ...(n === 90 ? { selected: '' } : {}) }, n + ' s')));
+      const timeSel = el('select', { id: 'lobby-time' }, ...[45, 60, 90, 120].map((n) => el('option', { value: n, ...(n === 90 ? { selected: '' } : {}) }, n + ' s')));
       timeSel.addEventListener('change', () => set('timeSec', Number(timeSel.value) || 90));
+      maxSel = el('select', { id: 'lobby-max' }, ...[2, 4, 6, 8, 10, 12, 16, 20, 24, 30].map((n) => el('option', { value: n, ...(n === 12 ? { selected: '' } : {}) }, String(n))));
+      maxSel.addEventListener('change', () => {
+        const max = Number(maxSel.value) || 12;
+        set('max', max);
+        lanState.room?.send({ type: 'maxplayers', max });
+      });
       const ownChk = el('input', { type: 'checkbox' });
       ownChk.addEventListener('change', () => set('ownPacks', ownChk.checked));
       const autoChk = el('input', { type: 'checkbox' });
@@ -467,12 +529,13 @@ function enterLobby({ code, host, name, statusEl, lobby, pub }) {
       g.append(
         el('h3', {}, t('spiel.setup.t')),
         radios,
-        el('div', { style: 'display:flex;gap:8px;align-items:center;margin-top:10px' }, rel, el('span', {}, t('spiel.relaxed'))),
-        el('div', { style: 'display:flex;gap:8px;align-items:center;margin-top:10px' }, autoChk, el('span', { title: t('spiel.autoNext.d') }, t('spiel.autoNext'))),
-        el('div', { style: 'display:flex;gap:8px;align-items:center;margin-top:10px' }, ownChk, el('span', {}, t('spiel.ownPacks'))),
+        el('label', { style: 'display:flex;gap:8px;align-items:center;margin-top:10px' }, rel, el('span', {}, t('spiel.relaxed'))),
+        el('label', { style: 'display:flex;gap:8px;align-items:center;margin-top:10px' }, autoChk, el('span', { title: t('spiel.autoNext.d') }, t('spiel.autoNext'))),
+        el('label', { style: 'display:flex;gap:8px;align-items:center;margin-top:10px' }, ownChk, el('span', {}, t('spiel.ownPacks'))),
         el('div', { class: 'fieldrow', style: 'margin-top:10px' },
-          el('div', {}, el('label', {}, t('spiel.rounds')), roundsSel),
-          el('div', {}, el('label', {}, t('spiel.time')), timeSel),
+          el('div', {}, el('label', { for: 'lobby-rounds' }, t('spiel.rounds')), roundsSel),
+          el('div', {}, el('label', { for: 'lobby-time' }, t('spiel.time')), timeSel),
+          el('div', {}, el('label', { for: 'lobby-max' }, t('lobby.maxPlayers')), maxSel),
         ),
       );
       return g;
@@ -480,23 +543,50 @@ function enterLobby({ code, host, name, statusEl, lobby, pub }) {
 
     const gameArea = el('div');
     setupCardOuter = setupControls();
+    const lobbyView = el('div', { class: 'wrap' }, lobbyCard, setupCardOuter, gameArea);
     app.innerHTML = '';
-    app.append(el('div', { class: 'wrap' }, lobbyCard, setupCardOuter, gameArea));
+    app.append(lobbyView);
     renderLobby();
     window.scrollTo(0, 0);
 
-    function hardLeave() {
-      leftGame = true;
-      window.__mmInGame = false;
-      window.__mmLeaveGame = null;
-      window.__lanRematch = null;
-      lanState.phase = 'idle';
+    function resetRoundTimers() {
+      clearTimeout(lanState.turnTimer);
+      lanState.turnTimer = null;
       clearTimeout(lanState.reviewTimer);
       lanState.reviewTimer = null;
       lanState.reviewAdvance = null;
       clearTimeout(lanState.voteTimer);
       lanState.voteTimer = null;
       lanState.voteAdvance = null;
+      lanState.turnAdvance = null;
+      lanState.collecting = false;
+      lanState.voting = false;
+      lanState.voteActive = null;
+      lanState.voteMemes = [];
+      lanState.lastResult = null;
+      lanState.lastFinal = null;
+      lanState.turnUntil = 0;
+      lanState.phase = 'idle';
+      gonePlayers.clear();
+      lastResume.clear();
+    }
+
+    function showLobby() {
+      startedFlag = false;
+      resetRoundTimers();
+      app.innerHTML = '';
+      app.append(lobbyView);
+      renderLobby();
+      window.scrollTo(0, 0);
+    }
+
+    function hardLeave() {
+      leftGame = true;
+      window.__mmInGame = false;
+      window.__mmLeaveGame = null;
+      window.__lanRematch = null;
+      clearRoomSession();
+      resetRoundTimers();
       document.body.classList.remove('in-game');
       if (lanState.room === room) lanState.room = null;
       room.close();
@@ -510,56 +600,109 @@ function enterLobby({ code, host, name, statusEl, lobby, pub }) {
     // Wer die Spiel-Route per Navigation verlässt, verlässt auch den Raum –
     // sonst warten die anderen auf eine Caption/Stimme, die nie kommt.
     window.addEventListener('hashchange', () => {
-      if (!leftGame && !location.hash.startsWith('#/spiel')) hardLeave();
+      // Auch #/spiel -> #/spiel?code=… oder zurück verlässt die Runde.
+      if (!leftGame && location.hash !== gameHash) hardLeave();
     });
-    window.addEventListener('pagehide', () => { try { room.close(); } catch {} }, { once: true });
+    window.addEventListener('pagehide', (e) => { if (!e.persisted) { try { room.close(); } catch {} } }, { once: true });
 
     async function sendOwnPack() {
       try {
         const me = await ServerAPI.me();
         if (!me) return;
         const items = await ServerAPI.library();
-        ownKeys = items.filter((x) => x.own).map((x) => 'srv:' + x.id);
+        // Private Einträge bleiben privat: nur geteilte Bilder dürfen in fremde Runden.
+        ownKeys = items.filter((x) => x.own && x.public).map((x) => 'srv:' + x.id);
         if (ownKeys.length) room.send({ type: 'ownpack', selfId: myId, tpls: ownKeys });
       } catch {}
     }
 
     room.onStatus((s) => {
-      if (s === 'closed') setStatus('⚠️ ' + t('lobby.error'));
-      else if (s === 'open' && ownKeys.length) room.send({ type: 'ownpack', selfId: myId, tpls: ownKeys });
+      if (s === 'closed') {
+        if (lobbyCard.isConnected) setStatus('⚠️ ' + t('lobby.error'));
+        else toast('⚠️ ' + t('lobby.error'));
+      } else if (s === 'open' && ownKeys.length) {
+        room.send({ type: 'ownpack', selfId: myId, tpls: ownKeys });
+      }
     });
 
     room.onMessage(async (msg) => {
       if (leftGame) return;
       switch (msg.type) {
         case 'ownpack':
-          if (hostId === myId) { lanState.ownPacks.set(msg.selfId, msg.tpls || []); renderLobby(); }
+          if (hostId === myId) {
+            lanState.ownPacks.set(msg.selfId, msg.tpls || []);
+            if (!startedFlag) renderLobby();
+          }
           break;
         case 'roster':
           players.clear();
           for (const p of msg.players) players.set(p.selfId, p.name);
           hostId = msg.hostId || (msg.players[0]?.selfId ?? null);
-          renderLobby();
+          maxPlayers = msg.max || maxPlayers;
+          if (msg.started) {
+            startedFlag = true;
+            // Ein Host, der die Seite neu geladen hat, beendet die laufende Runde
+            // sauber und kehrt mit allen in die Lobby zurück, statt sie zu blockieren.
+            // Nur ein bewusst fortgesetzter Seiten-Reload bricht die Runde ab;
+            // ein kurzer WebSocket-Reconnect derselben Seite spielt weiter.
+            // shortcut: Host-Reload kostet die laufende Runde (zurück in die Lobby),
+            // vollständiger Host-State-Restore wäre ein eigener Ausbau.
+            if (resume && msg.hostId === myId && !hostAbortedResume) {
+              hostAbortedResume = true;
+              room.send({ type: 'abort' });
+            }
+          }
+          if (!startedFlag) renderLobby();
           break;
         case 'joined':
           if (!players.has(msg.selfId)) { hostId = msg.hostId || hostId || msg.selfId; }
           players.set(msg.selfId, msg.name);
-          renderLobby();
+          maxPlayers = msg.max || maxPlayers;
+          if (maxSel) maxSel.value = String(maxPlayers);
+          if (hostId === myId && startedFlag && msg.selfId !== myId && gonePlayers.has(msg.selfId)) {
+            gonePlayers.delete(msg.selfId);
+            resumePlayer(msg.selfId);
+          } else if (!startedFlag) {
+            renderLobby();
+          }
+          break;
+        case 'resumed':
+          if (hostId === myId && startedFlag && msg.selfId !== myId) {
+            const now = Date.now();
+            if (now - (lastResume.get(msg.selfId) || 0) < 5000) break;
+            lastResume.set(msg.selfId, now);
+            gonePlayers.delete(msg.selfId);
+            resumePlayer(msg.selfId);
+          }
+          break;
+        case 'maxplayers':
+          maxPlayers = msg.max || maxPlayers;
+          if (maxSel) maxSel.value = String(maxPlayers);
+          if (!startedFlag) renderLobby();
           break;
         case 'rejected': {
           const key = msg.reason === 'notfound' ? 'lobby.notfound'
             : msg.reason === 'taken' ? 'lobby.taken'
               : msg.reason === 'full' ? 'lobby.full'
                 : msg.reason === 'started' ? 'lobby.started'
-                  : 'lobby.conflict';
+                  : msg.reason === 'rate' ? 'lobby.rate'
+                    : 'lobby.conflict';
           toast('⚠️ ' + t(key));
           leave();
           break;
         }
+        case 'abort':
+          showLobby();
+          toast(t('spiel.aborted'));
+          break;
         case 'left':
           players.delete(msg.selfId);
-          if (hostId === myId && startedFlag) {
-            if (lanState.collecting) handleHostSubmit({ selfId: msg.selfId, layers: [] });
+          if (hostId === myId && startedFlag && msg.selfId !== myId) {
+            gonePlayers.add(msg.selfId);
+            // Bereits abgegebene Captions/Votes nicht durch einen Disconnect löschen.
+            if (lanState.collecting && !lanState.memes.some((m) => m.playerId === msg.selfId)) {
+              handleHostSubmit({ selfId: msg.selfId, layers: [] });
+            }
             if (lanState.voting) window.__lanHostVote({ selfId: msg.selfId, gone: true });
           }
           if (hostId === msg.selfId) {
@@ -569,15 +712,17 @@ function enterLobby({ code, host, name, statusEl, lobby, pub }) {
               hostId = msg.hostId || next || null;
               renderLobby();
             } else if (!leftGame) {
-              gameArea.innerHTML = '';
-              gameArea.append(el('div', { class: 'card', style: 'max-width:480px;margin:20px auto;text-align:center' },
-                el('p', { style: 'font-size:1.1rem;font-weight:700' }, '🫠 Der Host ist gegangen – die Partie endet.'),
-                el('button', { class: 'btn', style: 'margin-top:10px', onclick: () => leave() }, '← ' + t('spiel.final.home')),
+              app.innerHTML = '';
+              app.append(el('div', { class: 'wrap phase-screen' },
+                el('div', { class: 'card', style: 'max-width:480px;margin:20px auto;text-align:center' },
+                  el('p', { style: 'font-size:1.1rem;font-weight:700' }, '🫠 ' + t('spiel.hostLeft')),
+                  el('button', { class: 'btn', style: 'margin-top:10px', onclick: () => leave() }, '← ' + t('spiel.final.home')),
+                ),
               ));
             }
             return;
           }
-          renderLobby();
+          if (!startedFlag) renderLobby();
           break;
         case 'start':
           startedFlag = true;
@@ -592,7 +737,16 @@ function enterLobby({ code, host, name, statusEl, lobby, pub }) {
           break;
         case 'turn':
           // Alle erstellen parallel – nur der eigene Turn betrifft einen selbst
+          startedFlag = true;
           if (msg.playerId === myId) doTurn(msg);
+          break;
+        case 'state':
+          if (msg.playerId === myId) {
+            startedFlag = true;
+            if (msg.kind === 'vote') doVote(msg.data);
+            else if (msg.kind === 'result') doResult(msg.data);
+            else if (msg.kind === 'final') doFinal(msg.data);
+          }
           break;
         case 'submit':
           // Nur der Host sammelt die Captions der Runde
@@ -608,6 +762,7 @@ function enterLobby({ code, host, name, statusEl, lobby, pub }) {
           lanState.rerollApply?.(msg);
           break;
         case 'voting-start':
+          startedFlag = true;
           if (msg.myId === myId) doVote(msg);
           break;
         case 'result':
@@ -621,6 +776,9 @@ function enterLobby({ code, host, name, statusEl, lobby, pub }) {
 
     room.connect();
     room.send({ type: 'hello', selfId: myId, name });
+    // Nur ein frisch geladener Gast meldet sich als „resumed“; ein kurzer
+    // WebSocket-Reconnect derselben Seite behält seinen Editorstand.
+    if (resume && !host) room.send({ type: 'resumed', selfId: myId });
     sendOwnPack();
 
     // Host-Logik in derselben Closure – über Modulebene erreichbar:
@@ -635,12 +793,13 @@ function enterLobby({ code, host, name, statusEl, lobby, pub }) {
 }
 
 // ---------- Host/Guest-Phasen (auf Modulebene, da Closure-Shared-State nötig) ----------
-const lanState = { cfg: null, room: null, round: 0, rounds: 3, memes: [], votes: [], totals: new Map(), theme: null, players: [], assignments: new Map(), tpls: {}, publicInfo: new Map(), turnAdvance: null, reviewAdvance: null, reviewTimer: null, voteTimer: null, voteIndex: 0, voteMemes: [], voteActive: null, voteAdvance: null, ownPacks: new Map(), collecting: false, voting: false, allMemes: [], phase: 'idle' }; // ownPacks: selfId -> [srv-Keys]
+const lanState = { cfg: null, room: null, round: 0, rounds: 3, memes: [], votes: [], totals: new Map(), theme: null, players: [], assignments: new Map(), tpls: {}, publicInfo: new Map(), turnAdvance: null, turnTimer: null, reviewAdvance: null, reviewTimer: null, voteTimer: null, voteIndex: 0, voteMemes: [], voteActive: null, voteAdvance: null, ownPacks: new Map(), collecting: false, voting: false, allMemes: [], phase: 'idle', turnUntil: 0, lastResult: null, lastFinal: null }; // ownPacks: selfId -> [srv-Keys]
 
 /** Host: Caption aus einer „submit“-Nachricht in die laufende Runde übernehmen */
 export function handleHostSubmit(msg) {
   if (!lanState.collecting) return; // späte Captions nach Ablauf der Runde ignorieren
   if (!msg?.selfId) return;
+  if (msg.round && Number(msg.round) !== lanState.round) return; // Caption aus einer alten Runde
   const top = String(msg.top ?? '').slice(0, 200);
   const bottom = String(msg.bottom ?? '').slice(0, 200);
   const layers = normLayers(msg.layers);
@@ -658,6 +817,38 @@ export function handleHostSubmit(msg) {
   }
   lanState.memes.push({ playerId: p.id, name: p.name, top, bottom, layers, tplKey });
   lanState.turnAdvance?.();
+}
+
+/** Einem wieder verbundenen Gast den gerade laufenden Spielzustand schicken. */
+function resumePlayer(playerId) {
+  if (!lanState.room || !lanState.players.some((p) => p.id === playerId)) return;
+  const player = lanState.players.find((p) => p.id === playerId);
+  if (Object.keys(lanState.tpls || {}).length) {
+    lanState.room.send({ type: 'templates', tpls: lanState.tpls, keys: Object.keys(lanState.tpls) });
+  }
+  if (lanState.phase === 'turn' && lanState.collecting) {
+    const left = Math.max(1, Math.round((lanState.turnUntil - Date.now()) / 1000));
+    lanState.room.send({
+      type: 'turn', playerId, name: player.name, round: lanState.round,
+      theme: lanState.theme, tplKey: lanState.assignments.get(playerId),
+      until: lanState.turnUntil, timeSec: left,
+    });
+  } else if (lanState.phase === 'vote' && lanState.voting) {
+    const v = lanState.votes.find((x) => x.selfId === playerId);
+    lanState.voteActive?.add(playerId); // zurück im Raum: wieder mitwarten
+    lanState.room.send({
+      type: 'state', playerId, kind: 'vote',
+      data: {
+        myId: playerId, memes: lanState.voteMemes, perMeme: 20,
+        startIndex: lanState.voteIndex,
+        myVotes: v ? { ups: v.ups, downs: v.downs, mehs: v.mehs, peak: v.peak } : null,
+      },
+    });
+  } else if (lanState.phase === 'review' && lanState.lastResult) {
+    lanState.room.send({ type: 'state', playerId, kind: 'result', data: lanState.lastResult });
+  } else if (lanState.phase === 'final' && lanState.lastFinal) {
+    lanState.room.send({ type: 'state', playerId, kind: 'final', data: lanState.lastFinal });
+  }
 }
 
 async function announceStart(msg) {
@@ -686,16 +877,16 @@ function doTurn(msg) {
   async function setupPreview() {
     const tpl = await resolveTpl(msg.tplKey);
     if (!tpl) throw new Error('Template fehlt');
-    const canvas = el('canvas', { width: 640, height: 640 });
+    const canvas = el('canvas', { width: 640, height: 640, 'aria-label': t('spiel.turn.yours') });
     const mc = new MemeCanvas(canvas);
     const fieldsWrap = el('div', { class: 'turn-fields' });
     const rows = new Map();
 
     function addRow(layer) {
-      const inp = el('textarea', { rows: 2, placeholder: t('spiel.turn.field', { n: rows.size + 1 }) });
+      const inp = el('textarea', { rows: 2, 'aria-label': t('spiel.turn.field', { n: rows.size + 1 }), placeholder: t('spiel.turn.field', { n: rows.size + 1 }) });
       const row = el('div', { style: 'display:flex;gap:6px;align-items:flex-start;margin-bottom:8px' },
         inp,
-        el('button', { class: 'btn btn-sm btn-red', type: 'button', title: t('pakete.delTpl'), onclick: () => { mc.removeLayer(layer.id); row.remove(); rows.delete(layer.id); } }, '🗑'),
+        el('button', { class: 'btn btn-sm btn-red', type: 'button', title: t('pakete.delTpl'), 'aria-label': t('pakete.delTpl'), onclick: () => { mc.removeLayer(layer.id); row.remove(); rows.delete(layer.id); } }, '🗑'),
       );
       inp.addEventListener('input', () => { mc.updateLayer(layer.id, { text: inp.value }); });
       inp.addEventListener('focus', () => { if (mc.selectedId !== layer.id) mc.select(layer.id); });
@@ -732,7 +923,7 @@ function doTurn(msg) {
       lanState.rerollApply = null;
       // Das tatsächlich bearbeitete Template mitschicken: verhindert, dass ein
       // spätes Reroll im Review ein anderes Bild zeigt als im Editor.
-      room?.send({ type: 'submit', selfId: room.selfId, layers, tplKey: currentTplKey });
+      room?.send({ type: 'submit', selfId: room.selfId, layers, tplKey: currentTplKey, round: msg.round });
       showSubmitted(preview);
     }
 
@@ -831,6 +1022,7 @@ function doTurn(msg) {
     // davon, ob der Browser gerade requestAnimationFrame drosselt.
     mc.startAnimation();
     window.scrollTo(0, 0);
+    navigator.vibrate?.([120, 80, 120]); // Handy in der Tasche merkt, dass der Turn dran ist
 
     // Lokale Rundenzeit statt Geräteuhr: verhindert, dass ein Handy mit falscher Uhrzeit sofort abgibt.
     const leftSec = Math.max(1, Number(msg.timeSec) || Math.round((msg.until - Date.now()) / 1000));
@@ -872,7 +1064,7 @@ function doVote(msg) {
   const app = document.getElementById('app');
   const room = lanState.room;
   // Der Host hat die Reihenfolge gemischt; alle sehen exakt dieselbe Reihenfolge.
-  const list = msg.memes;
+  const list = Array.isArray(msg.memes) ? msg.memes : [];
   const myId = msg.myId;
 
   if (!list.length) {
@@ -891,9 +1083,16 @@ function doVote(msg) {
   }
 
   const perMeme = Number(msg.perMeme) || 20; // Sekunden pro Meme, für alle gleich
-  const ups = new Set(), downs = new Set(), mehs = new Set();
+  const prev = msg.myVotes || {};
+  const valid = new Set(list.map((m) => m.playerId));
+  const ups = new Set((prev.ups || []).filter((id) => valid.has(id)));
+  const downs = new Set((prev.downs || []).filter((id) => valid.has(id)));
+  const mehs = new Set((prev.mehs || []).filter((id) => valid.has(id)));
   const cache = {};
-  let peak = null, ended = false, idx = 0, showSeq = 0, clock = null;
+  let peak = valid.has(prev.peak) ? prev.peak : null;
+  let ended = false;
+  let idx = Math.max(0, Math.min(list.length - 1, Number(msg.startIndex) || 0));
+  let showSeq = 0, clock = null, fallbackTimer = null;
   let memeStartedAt = Date.now();
 
   const mediaFrame = el('div', { class: 'vote-media-frame' });
@@ -915,7 +1114,7 @@ function doVote(msg) {
   const dotBtns = list.map((m, i) => el('span', { class: 'vote-dot' }, String(i + 1)));
   dots.append(...dotBtns);
 
-  function isMine() { return list[idx].playerId === myId; }
+  function isMine() { return !!list[idx] && list[idx].playerId === myId; }
 
   function sendVote() {
     // Ohne Abgeben-Button zählt jede Auswahl sofort; spätere Änderungen
@@ -926,6 +1125,7 @@ function doVote(msg) {
 
   function paint() {
     const cur = list[idx];
+    if (!cur) return;
     const mine = cur.playerId === myId;
     upB.classList.toggle('active', ups.has(cur.playerId));
     dnB.classList.toggle('active', downs.has(cur.playerId));
@@ -949,6 +1149,8 @@ function doVote(msg) {
     ended = true;
     if (clock) clearInterval(clock);
     clock = null;
+    clearTimeout(fallbackTimer);
+    fallbackTimer = null;
     secs.textContent = '0 s';
     timerWrap.firstElementChild.style.width = '0%';
     sendVote();
@@ -956,6 +1158,8 @@ function doVote(msg) {
 
   function nextMeme(index) {
     if (ended || !mediaFrame.isConnected) return;
+    clearTimeout(fallbackTimer);
+    fallbackTimer = null;
     if (index >= list.length) { endVote(); return; }
     idx = index;
     memeStartedAt = Date.now();
@@ -967,6 +1171,7 @@ function doVote(msg) {
   async function show() {
     const seq = ++showSeq;
     const m = list[idx];
+    if (!m) return;
     meta.textContent = m.name;
     paint();
     clearLiveView();
@@ -993,38 +1198,49 @@ function doVote(msg) {
   }
 
   upB.addEventListener('click', () => {
-    if (ended || isMine()) return;
-    const id = list[idx].playerId;
+    const cur = list[idx];
+    if (!cur || ended || isMine()) return;
+    const id = cur.playerId;
     if (ups.has(id)) ups.delete(id); else { downs.delete(id); mehs.delete(id); ups.add(id); }
     sendVote();
   });
   dnB.addEventListener('click', () => {
-    if (ended || isMine()) return;
-    const id = list[idx].playerId;
+    const cur = list[idx];
+    if (!cur || ended || isMine()) return;
+    const id = cur.playerId;
     if (downs.has(id)) downs.delete(id); else { ups.delete(id); mehs.delete(id); downs.add(id); }
     sendVote();
   });
   mehB.addEventListener('click', () => {
-    if (ended || isMine()) return;
-    const id = list[idx].playerId;
+    const cur = list[idx];
+    if (!cur || ended || isMine()) return;
+    const id = cur.playerId;
     if (mehs.has(id)) mehs.delete(id); else { ups.delete(id); downs.delete(id); mehs.add(id); }
     sendVote();
   });
   pkB.addEventListener('click', () => {
-    if (ended || isMine()) return;
-    peak = peak === list[idx].playerId ? null : list[idx].playerId;
+    const cur = list[idx];
+    if (!cur || ended || isMine()) return;
+    peak = peak === cur.playerId ? null : cur.playerId;
     sendVote();
   });
 
   // Pro Meme eine eigene Uhr. Der Host schaltet weiter, sobald alle gevotet
-  // haben; die lokale Uhr ist nur der Fallback nach Ablauf der vollen Zeit.
+  // haben; die lokale Uhr ist nur der Fallback. 2 s Gnade, damit ein leicht
+  // verspätetes vote-next nicht ein Meme überspringt.
   clock = setInterval(() => {
     if (!mediaFrame.isConnected) { clearInterval(clock); clearLiveView(); return; }
     const left = perMeme - (Date.now() - memeStartedAt) / 1000;
     secs.textContent = Math.max(0, Math.ceil(left)) + ' s';
     timerWrap.firstElementChild.style.width = `${Math.max(0, left / perMeme) * 100}%`;
     timerWrap.classList.toggle('warn', left <= 3);
-    if (left <= 0) nextMeme(idx + 1);
+    if (left <= 0 && !fallbackTimer) {
+      const at = idx;
+      fallbackTimer = setTimeout(() => {
+        fallbackTimer = null;
+        if (!ended && idx === at) nextMeme(at + 1);
+      }, 2000);
+    }
   }, 100);
 
   app.innerHTML = '';
@@ -1049,6 +1265,7 @@ function doVote(msg) {
     ),
   ));
   window.scrollTo(0, 0);
+  navigator.vibrate?.(80);
   show();
 }
 
@@ -1133,7 +1350,7 @@ function doResult(msg) {
   const isHost = lanState.hostId === lanState.room?.selfId;
   const autoNext = !!msg.autoNext;
   const advanceIn = Number(msg.advanceIn) || 0;
-  const { grid } = buildMemeReview(msg.scores);
+  const { grid } = buildMemeReview(msg.scores, true);
 
   const action = isHost
     ? el('button', {
@@ -1171,12 +1388,13 @@ function doResult(msg) {
 
 function doFinal(msg) {
   lanState.phase = 'final';
+  lanState.lastFinal = msg;
   window.__lanVoteNext = null;
   confetti();
   const app = document.getElementById('app');
   const isHost = lanState.hostId === lanState.room?.selfId;
   const medals = ['🥇', '🥈', '🥉'];
-  const allMemes = (msg.allMemes?.length ? msg.allMemes : msg.best || [])
+  const allMemes = (msg.allMemes || [])
     .slice().sort((a, b) => (b.pts || 0) - (a.pts || 0));
   const { grid, items } = buildMemeReview(allMemes, true);
 
@@ -1208,6 +1426,8 @@ function doFinal(msg) {
   function replay() {
     lanState.room?.close();
     lanState.room = null;
+    lanState.phase = 'idle';
+    clearRoomSession();
     window.__mmInGame = false;
     window.__mmLeaveGame = null;
     clearTimeout(lanState.reviewTimer);
@@ -1268,6 +1488,8 @@ window.__lanHostStart = function (cfg, room, playersMap, myId) {
   clearTimeout(lanState.reviewTimer);
   lanState.reviewTimer = null;
   lanState.reviewAdvance = null;
+  clearTimeout(lanState.turnTimer);
+  lanState.turnTimer = null;
   lanState.collecting = false;
   lanState.voting = false;
   lanState.voteActive = null;
@@ -1276,12 +1498,16 @@ window.__lanHostStart = function (cfg, room, playersMap, myId) {
   clearTimeout(lanState.voteTimer);
   lanState.voteTimer = null;
   lanState.voteAdvance = null;
-  const playerList = [...playersMap.entries()].map(([id, name]) => ({ id, name }));
+  lanState.lastResult = null;
+  lanState.lastFinal = null;
+  lanState.turnUntil = 0;
+  let playerList = [...playersMap.entries()].map(([id, name]) => ({ id, name }));
   if (playerList.length < 2) { toast(t('spiel.lobby.needPlayers')); return; }
   lanState.phase = 'start';
   clearTplCache();
   window.__lanTpls = {};
   lanState.players = playerList;
+  let startSent = false;
 
   async function runRound(r) {
     lanState.round = r;
@@ -1291,7 +1517,31 @@ window.__lanHostStart = function (cfg, room, playersMap, myId) {
     const theme = cfg.mode === 'theme' ? themes[(r * 7) % themes.length] : null;
     lanState.theme = theme;
     let tplKeys;
-    try { tplKeys = await pickTemplates(playerList.length, cfg.mode, playerList.map((p) => p.id), cfg.ownPacks ? lanState.ownPacks : null); } catch (e) { toast(e.message); lanState.phase = 'idle'; return; }
+    // Während des Template-Ladens kann noch jemand beitreten. Erst starten,
+    // wenn die Spielerliste stabil ist, sonst bekommt die Person keinen Turn.
+    for (;;) {
+      try {
+        tplKeys = await pickTemplates(playerList.length, cfg.mode, playerList.map((p) => p.id), cfg.ownPacks ? lanState.ownPacks : null);
+      } catch (e) {
+        toast(e.message);
+        lanState.phase = 'idle';
+        return;
+      }
+      const latest = [...playersMap.entries()].map(([id, name]) => ({ id, name }));
+      if (latest.length === playerList.length && latest.every((p, i) => p.id === playerList[i].id)) break;
+      playerList = latest;
+    }
+    if (playerList.length < 2) {
+      toast(t('spiel.lobby.needPlayers'));
+      lanState.phase = 'idle';
+      return;
+    }
+    lanState.players = playerList;
+    // Erst wenn wirklich Vorlagen da sind, startet die Runde für die Gäste.
+    if (!startSent) {
+      startSent = true;
+      room.send({ type: 'start', hostId: myId, players: playerList, cfg });
+    }
     lanState.assignments = new Map(playerList.map((p, i) => [p.id, tplKeys[i]]));
     lanState.validTpls = new Set(tplKeys);
 
@@ -1326,6 +1576,8 @@ window.__lanHostStart = function (cfg, room, playersMap, myId) {
     // Turn-Phase: alle erstellen parallel, gemeinsames Zeitfenster
     const until = Date.now() + cfg.timeSec * 1000;
     lanState.collecting = true;
+    lanState.phase = 'turn';
+    lanState.turnUntil = until;
     for (let i = 0; i < playerList.length; i++) {
       room.send({
         type: 'turn', playerId: playerList[i].id, name: playerList[i].name, round: r,
@@ -1334,10 +1586,11 @@ window.__lanHostStart = function (cfg, room, playersMap, myId) {
     }
     let turnDone = false;
     const finishTurn = () => {
-      if (turnDone) return;
+      if (turnDone || lanState.phase !== 'turn' || lanState.round !== r) return;
       turnDone = true;
       lanState.collecting = false;
       clearTimeout(turnTimer);
+      lanState.turnTimer = null;
       for (const p of playerList) {
         if (!lanState.memes.some((m) => m.playerId === p.id)) {
           lanState.memes.push({ playerId: p.id, name: p.name, top: '', bottom: '', tplKey: lanState.assignments.get(p.id) || null });
@@ -1346,6 +1599,7 @@ window.__lanHostStart = function (cfg, room, playersMap, myId) {
       startVoting();
     };
     const turnTimer = setTimeout(finishTurn, cfg.timeSec * 1000 + 1500);
+    lanState.turnTimer = turnTimer;
     // Wenn alle Captions da sind, geht es sofort ins Voting
     lanState.turnAdvance = () => {
       if (playerList.every((p) => lanState.memes.some((m) => m.playerId === p.id))) finishTurn();
@@ -1357,6 +1611,7 @@ window.__lanHostStart = function (cfg, room, playersMap, myId) {
       lanState.voteIndex = 0;
       lanState.voteActive = new Set(playerList.map((p) => p.id));
       lanState.voting = true;
+      lanState.phase = 'vote';
       const perMeme = 20;
 
       // Review-Bilder schon während der Abstimmung auf dem Host rendern.
@@ -1418,11 +1673,14 @@ window.__lanHostStart = function (cfg, room, playersMap, myId) {
         if (img) s.img = img;
       }
 
+      // Kompakte 360-px-Bilder bleiben im Finale; kein Re-Render auf jedem Handy.
       lanState.allMemes.push(...scores);
+      lanState.phase = 'review';
       const isLast = r >= lanState.rounds;
       const autoNext = !!cfg.autoNext;
       const advanceIn = autoNext ? 10 : 0;
-      room.send({ type: 'result', round: r, rounds: lanState.rounds, scores, autoNext, advanceIn });
+      lanState.lastResult = { type: 'result', round: r, rounds: lanState.rounds, scores, autoNext, advanceIn };
+      room.send(lanState.lastResult);
 
       // Review bleibt stehen, bis der Host weiterklickt – oder läuft automatisch weiter.
       let advanced = false;
@@ -1438,7 +1696,7 @@ window.__lanHostStart = function (cfg, room, playersMap, myId) {
             .map((p) => ({ id: p.id, name: p.name, pts: lanState.totals.get(p.id) || 0 }))
             .sort((a, b) => b.pts - a.pts);
           const allMemes = [...lanState.allMemes].sort((a, b) => b.pts - a.pts);
-          room.send({ type: 'final', standings, relaxed: cfg.relaxed, best: allMemes.slice(0, 5), allMemes });
+          room.send({ type: 'final', standings, relaxed: cfg.relaxed, allMemes });
         } else {
           runRound(r + 1);
         }
@@ -1447,15 +1705,14 @@ window.__lanHostStart = function (cfg, room, playersMap, myId) {
     }
   }
 
-  room.send({ type: 'start', hostId: myId, players: playerList, cfg });
   runRound(1);
 };
 
 window.__lanHostVote = function (msg) {
   if (!lanState.voting) return; // späte Stimmen nach der Auswertung ignorieren
   if (msg?.gone) {
+    // Stimme behalten, nur nicht mehr auf die Person warten.
     lanState.voteActive?.delete(msg.selfId);
-    lanState.votes = lanState.votes.filter((v) => v.selfId !== msg.selfId);
   } else {
     const next = { selfId: msg.selfId, ups: msg.ups || [], downs: msg.downs || [], mehs: msg.mehs || [], peak: msg.peak || null };
     const existing = lanState.votes.find((v) => v.selfId === msg.selfId);

@@ -116,6 +116,36 @@ async function updateJson(file, mutate) {
 }
 const readLibrary = () => readJson(LIBRARY_FILE);
 
+// Uploads laufen nacheinander durch Quota-Check + Write – sonst überholen sich
+// parallele Requests und die Quota wird überschritten.
+let uploadQueue = Promise.resolve();
+function withUploadLock(job) {
+  const run = uploadQueue.then(job);
+  uploadQueue = run.catch(() => {});
+  return run;
+}
+
+// ---------- Rate-Limit (Fixed Window, pro IP + Bucket) ----------
+const RATE_LIMITS = {
+  login: [30, 60000],
+  register: [30, 60000],
+  upload: [120, 60000],
+  wscreate: [60, 60000],
+};
+const rateBuckets = new Map(); // `${ip}|${bucket}` -> { count, reset }
+function rateLimit(req, bucket) {
+  const [limit, windowMs] = RATE_LIMITS[bucket];
+  const key = `${req.socket?.remoteAddress || 'unknown'}|${bucket}`;
+  const now = Date.now();
+  let entry = rateBuckets.get(key);
+  if (!entry || entry.reset <= now) {
+    entry = { count: 0, reset: now + windowMs };
+    rateBuckets.set(key, entry);
+  }
+  entry.count++;
+  return entry.count <= limit;
+}
+
 // Dateityp ausschließlich über Magic Bytes – kein Vertrauen in Client-Mimes.
 // SVG ist bewusst nicht erlaubt, weil eingebettete Skripte im App-Origin liefen.
 function guessExt(buf) {
@@ -191,13 +221,14 @@ async function readAuthBody(req) {
 }
 
 async function handleRegister(req, res) {
+  if (!rateLimit(req, 'register')) return json(res, 429, { error: 'too many requests', code: 'rate_limited' });
   let body;
-  try { body = await readAuthBody(req); } catch { return json(res, 400, { error: 'invalid json' }); }
-  if (!body || typeof body !== 'object' || Array.isArray(body)) return json(res, 400, { error: 'invalid body' });
+  try { body = await readAuthBody(req); } catch { return json(res, 400, { error: 'invalid json', code: 'invalid_json' }); }
+  if (!body || typeof body !== 'object' || Array.isArray(body)) return json(res, 400, { error: 'invalid body', code: 'invalid_body' });
   const email = String(body.email || '').trim().toLowerCase().slice(0, 120);
   const pw = String(body.password || '');
-  if (!EMAIL_RE.test(email)) return json(res, 400, { error: 'invalid email' });
-  if (pw.length < 8) return json(res, 400, { error: 'password too short (min. 8 characters)' });
+  if (!EMAIL_RE.test(email)) return json(res, 400, { error: 'invalid email', code: 'invalid_email' });
+  if (pw.length < 8) return json(res, 400, { error: 'password too short (min. 8 characters)', code: 'password_short' });
   const salt = crypto.randomBytes(16).toString('hex');
   const user = { id: crypto.randomUUID(), email, pw: `scrypt$${salt}$${await hashPassword(pw, salt)}`, createdAt: Date.now() };
   let inserted = false;
@@ -207,22 +238,23 @@ async function handleRegister(req, res) {
     inserted = true;
     return list;
   });
-  if (!inserted) return json(res, 409, { error: 'email already registered' });
+  if (!inserted) return json(res, 409, { error: 'email already registered', code: 'email_taken' });
   return json(res, 200, { user: publicUser(user) }, { 'Set-Cookie': startSession(req, res, user) });
 }
 
 async function handleLogin(req, res) {
+  if (!rateLimit(req, 'login')) return json(res, 429, { error: 'too many requests', code: 'rate_limited' });
   let body;
-  try { body = await readAuthBody(req); } catch { return json(res, 400, { error: 'invalid json' }); }
-  if (!body || typeof body !== 'object' || Array.isArray(body)) return json(res, 400, { error: 'invalid body' });
+  try { body = await readAuthBody(req); } catch { return json(res, 400, { error: 'invalid json', code: 'invalid_json' }); }
+  if (!body || typeof body !== 'object' || Array.isArray(body)) return json(res, 400, { error: 'invalid body', code: 'invalid_body' });
   const email = String(body.email || '').trim().toLowerCase().slice(0, 120);
   const pw = String(body.password || '');
   const user = (await readJson(USERS_FILE)).find((u) => u.email === email);
   if (!user) {
     await scryptAsync(pw, 'no-such-user', 32).catch(() => {}); // gleiche Kosten wie ein echter Login
-    return json(res, 401, { error: 'wrong email or password' });
+    return json(res, 401, { error: 'wrong email or password', code: 'bad_credentials' });
   }
-  if (!(await verifyPassword(pw, user.pw))) return json(res, 401, { error: 'wrong email or password' });
+  if (!(await verifyPassword(pw, user.pw))) return json(res, 401, { error: 'wrong email or password', code: 'bad_credentials' });
   return json(res, 200, { user: publicUser(user) }, { 'Set-Cookie': startSession(req, res, user) });
 }
 
@@ -237,6 +269,27 @@ async function handleMe(req, res) {
   if (!user) return json(res, 401, { error: 'not signed in' });
   const used = (await readLibrary()).reduce((s, x) => s + (x.owner === user.id ? (x.size || 0) : 0), 0);
   return json(res, 200, { user: publicUser(user), used, quota: USER_QUOTA_BYTES });
+}
+
+async function handleDeleteAccount(req, res) {
+  const user = await currentUser(req);
+  if (!user) return json(res, 401, { error: 'not signed in', code: 'not_signed_in' });
+  return withUploadLock(async () => {
+    const owned = (await readLibrary()).filter((x) => x.owner === user.id);
+    await updateJson(LIBRARY_FILE, (next) => next
+      .filter((x) => x.owner !== user.id)
+      .map((x) => (Array.isArray(x.votes) && x.votes.includes(user.id)
+        ? { ...x, votes: x.votes.filter((id) => id !== user.id) }
+        : x)));
+    for (const e of owned) {
+      for (const f of await fs.readdir(UPLOADS_DIR).catch(() => [])) {
+        if (f.startsWith(`${e.id}.`)) await fs.unlink(path.join(UPLOADS_DIR, f)).catch(() => {});
+      }
+    }
+    await updateJson(USERS_FILE, (list) => list.filter((u) => u.id !== user.id));
+    for (const [token, session] of sessions) if (session.userId === user.id) sessions.delete(token);
+    return json(res, 200, { ok: true }, { 'Set-Cookie': 'mm_sid=; Path=/; Max-Age=0; HttpOnly; SameSite=Lax' });
+  });
 }
 
 // Voting: ein Vote pro Account pro Entry – wiederholtes Treffen hebt ihn auf.
@@ -264,6 +317,7 @@ async function handleVote(req, res) {
 
 // ---------- API ----------
 async function handleUpload(req, res) {
+  if (!rateLimit(req, 'upload')) return json(res, 429, { error: 'too many requests', code: 'rate_limited' });
   const declared = Number(req.headers['content-length'] || 0);
   if (declared > MAX_BODY_BYTES) return json(res, 413, { error: 'file too large' });
   const user = await currentUser(req);
@@ -289,88 +343,104 @@ async function handleUpload(req, res) {
   if (!buf.length) return json(res, 400, { error: 'invalid image data' });
   if (buf.length > MAX_UPLOAD_BYTES) return json(res, 413, { error: 'file too large' });
 
-  const lib0 = await readLibrary();
-  const existing = lib0.find((x) => x.id === id);
-  if (existing && !existing.owner) return json(res, 403, { error: 'shared entries are read-only' });
-  if (existing && !user) return json(res, 403, { error: 'sign in to change this entry' });
-  if (existing?.owner && existing.owner !== user?.id) return json(res, 403, { error: 'entry belongs to another account' });
-  // Neu oder eigener Überschreib zählt zur Account-Quota; anonyme Uploads zur gemeinsamen Quota.
-  const willOwn = !!user && (!existing || existing.owner === user.id);
-  if (willOwn) {
-    const used = lib0.reduce((s, x) => s + (x.owner === user.id ? (x.size || 0) : 0), 0);
-    const replace = existing?.owner === user.id ? (existing.size || 0) : 0;
-    if (used - replace + buf.length > USER_QUOTA_BYTES) return json(res, 413, { error: `quota exceeded (${Math.round(USER_QUOTA_BYTES / 1048576)} MB)` });
-  } else {
-    const used = lib0.reduce((s, x) => s + (!x.owner ? (x.size || 0) : 0), 0);
-    if (used + buf.length > ANON_QUOTA_BYTES) return json(res, 413, { error: `shared quota exceeded (${Math.round(ANON_QUOTA_BYTES / 1048576)} MB)` });
-  }
-
   const ext = guessExt(buf);
   if (!ext) return json(res, 400, { error: 'unsupported image type' });
   // Der servte Type kommt ausschließlich aus unserer eigenen Map.
   const safeMime = MIME['.' + ext] || 'application/octet-stream';
-  const file = path.join(UPLOADS_DIR, `${id}.${ext}`);
-  const tmp = `${file}.tmp`;
-  try {
-    await fs.writeFile(tmp, buf);
-    await fs.rename(tmp, file);
-  } catch (e) {
-    await fs.unlink(tmp).catch(() => {});
-    throw e;
-  }
-  // Alte Dateien derselben ID mit anderer Endung (z. B. PNG → JPG) aufräumen.
-  for (const f of await fs.readdir(UPLOADS_DIR).catch(() => [])) {
-    if (f.startsWith(`${id}.`) && f !== `${id}.${ext}`) await fs.unlink(path.join(UPLOADS_DIR, f)).catch(() => {});
-  }
+  // Ohne Konto gibt es keinen Besitzer, der „privat“ durchsetzen könnte.
+  const shared = body.shared === true || !user;
 
-  const shared = body.shared === true;
-  const entry = { id, name, mime: safeMime, ext, size: buf.length, createdAt: Date.now(), owner: willOwn ? user.id : (existing?.owner || null), anonOwner: willOwn ? null : (existing?.anonOwner || anon), shared: shared || !!existing?.shared, votes: existing?.votes || [] };
-  await updateJson(LIBRARY_FILE, (lib) => {
-    const i = lib.findIndex((x) => x.id === id);
-    if (i >= 0) lib[i] = { ...lib[i], ...entry, createdAt: lib[i].createdAt };
-    else lib.push(entry);
-    return lib;
+  return withUploadLock(async () => {
+    // Unter dem Lock frisch lesen – sonst prüfen parallele Uploads dieselbe alte Quota.
+    const lib = await readLibrary();
+    const existing = lib.find((x) => x.id === id);
+    if (existing && !existing.owner) return json(res, 403, { error: 'shared entries are read-only' });
+    if (existing && !user) return json(res, 403, { error: 'sign in to change this entry' });
+    if (existing?.owner && existing.owner !== user?.id) return json(res, 403, { error: 'entry belongs to another account' });
+    // Neu oder eigener Überschreib zählt zur Account-Quota; anonyme Uploads zur gemeinsamen Quota.
+    const willOwn = !!user && (!existing || existing.owner === user.id);
+    if (willOwn) {
+      const used = lib.reduce((s, x) => s + (x.owner === user.id ? (x.size || 0) : 0), 0);
+      const replace = existing?.owner === user.id ? (existing.size || 0) : 0;
+      if (used - replace + buf.length > USER_QUOTA_BYTES) return json(res, 413, { error: `quota exceeded (${Math.round(USER_QUOTA_BYTES / 1048576)} MB)` });
+    } else {
+      const used = lib.reduce((s, x) => s + (!x.owner ? (x.size || 0) : 0), 0);
+      if (used + buf.length > ANON_QUOTA_BYTES) return json(res, 413, { error: `shared quota exceeded (${Math.round(ANON_QUOTA_BYTES / 1048576)} MB)` });
+    }
+
+    const file = path.join(UPLOADS_DIR, `${id}.${ext}`);
+    const tmp = `${file}.tmp`;
+    try {
+      await fs.writeFile(tmp, buf);
+      await fs.rename(tmp, file);
+    } catch (e) {
+      await fs.unlink(tmp).catch(() => {});
+      throw e;
+    }
+
+    const entry = { id, name, mime: safeMime, ext, size: buf.length, createdAt: Date.now(), owner: willOwn ? user.id : (existing?.owner || null), anonOwner: willOwn ? null : (existing?.anonOwner || anon), shared: shared || !!existing?.shared, votes: existing?.votes || [] };
+    try {
+      await updateJson(LIBRARY_FILE, (next) => {
+        const i = next.findIndex((x) => x.id === id);
+        if (i >= 0) next[i] = { ...next[i], ...entry, createdAt: next[i].createdAt };
+        else next.push(entry);
+        return next;
+      });
+    } catch (e) {
+      await fs.unlink(file).catch(() => {}); // Datei ohne Bibliothekseintrag wieder entfernen
+      throw e;
+    }
+    // Alte Dateien derselben ID mit anderer Endung (z. B. PNG → JPG) erst nach
+    // erfolgreichem Bibliotheks-Update aufräumen.
+    for (const f of await fs.readdir(UPLOADS_DIR).catch(() => [])) {
+      if (f.startsWith(`${id}.`) && f !== `${id}.${ext}`) await fs.unlink(path.join(UPLOADS_DIR, f)).catch(() => {});
+    }
+    return json(res, 200, { ok: true, id }, anonHeader ? { 'Set-Cookie': anonHeader } : {});
   });
-  return json(res, 200, { ok: true, id }, anonHeader ? { 'Set-Cookie': anonHeader } : {});
 }
 
 async function handleDelete(req, res, id) {
-  const lib = await readLibrary();
-  const entry = lib.find((x) => x.id === id);
-  if (!entry) return json(res, 404, { error: 'not found' });
-  if (entry.owner) {
-    const user = await currentUser(req);
-    if (!user || entry.owner !== user.id) return json(res, 403, { error: 'entry belongs to another account' });
-  } else if (entry.anonOwner) {
-    const anon = cookieAnon(req);
-    if (!anon || anon !== entry.anonOwner) return json(res, 403, { error: 'not your upload' });
-  }
-  // Alle Dateien mit dieser ID entfernen – auch Reste einer früheren Endung.
-  for (const f of await fs.readdir(UPLOADS_DIR).catch(() => [])) {
-    if (f.startsWith(`${id}.`)) await fs.unlink(path.join(UPLOADS_DIR, f)).catch(() => {});
-  }
-  await updateJson(LIBRARY_FILE, (fresh) => fresh.filter((x) => x.id !== id));
-  return json(res, 200, { ok: true });
+  return withUploadLock(async () => {
+    const lib = await readLibrary();
+    const entry = lib.find((x) => x.id === id);
+    if (!entry) return json(res, 404, { error: 'not found' });
+    if (entry.owner) {
+      const user = await currentUser(req);
+      if (!user || entry.owner !== user.id) return json(res, 403, { error: 'entry belongs to another account' });
+    } else if (entry.anonOwner) {
+      const anon = cookieAnon(req);
+      if (!anon || anon !== entry.anonOwner) return json(res, 403, { error: 'not your upload' });
+    }
+    // Erst den Eintrag entfernen, dann die Dateien – nicht umgekehrt.
+    await updateJson(LIBRARY_FILE, (fresh) => fresh.filter((x) => x.id !== id));
+    for (const f of await fs.readdir(UPLOADS_DIR).catch(() => [])) {
+      if (f.startsWith(`${id}.`)) await fs.unlink(path.join(UPLOADS_DIR, f)).catch(() => {});
+    }
+    return json(res, 200, { ok: true });
+  });
 }
 
 async function serveUpload(id, req, res) {
   const lib = await readLibrary();
   const entry = lib.find((x) => x.id === id);
   if (!entry) return notFound(res);
-  // Private Einträge sind für angemeldete LAN-Spieler erreichbar, aber nicht
-  // für anonyme Besucher und nicht über die öffentliche Bibliothek auffindbar.
-  if (entry.owner && !entry.shared && !(await currentUser(req))) return json(res, 401, { error: 'not signed in' });
+  // Private Einträge gehören nur dem Besitzer: anonym 401, fremde Accounts 403.
+  if (entry.owner && !entry.shared) {
+    const user = await currentUser(req);
+    if (!user) return json(res, 401, { error: 'not signed in' });
+    if (entry.owner !== user.id) return json(res, 403, { error: 'entry belongs to another account' });
+  }
   const file = path.join(UPLOADS_DIR, `${entry.id}.${entry.ext}`);
   const ext = path.extname(file).toLowerCase();
   const isSvg = ext === '.svg';
   const st = await fs.stat(file).catch(() => null);
   if (!st) return notFound(res);
   const etag = ETAG_OF(st);
-  // Öffentliche IDs werden nie neu belegt -> ein Jahr immutable. Private bleiben
-  // am Login hängen und werden deshalb nur kurz gecacht.
+  // Öffentliche/geteilte IDs sind austauschbar -> nur kurz cachen. Private bleiben
+  // am Login hängen und werden ebenfalls nur kurz gecacht.
   const cacheControl = entry.owner && !entry.shared
     ? 'private, max-age=300'
-    : 'public, max-age=31536000, immutable';
+    : 'public, max-age=300';
   const headers = {
     ...SECURITY_HEADERS,
     'Content-Type': isSvg ? 'application/octet-stream' : (IMAGE_MIMES.has(entry.mime) ? entry.mime : mimeOf(file)),
@@ -417,14 +487,22 @@ async function serveStatic(pathname, req, res) {
   const cacheControl = posixRel === 'index.html'
     ? 'no-cache'
     : posixRel.startsWith('assets/') ? 'public, max-age=604800' : 'public, max-age=300';
+  const isIndex = posixRel === 'index.html';
+  // Die OG-URLs in index.html hängen vom Host ab.
+  const vary = isIndex ? 'Accept-Encoding, Host' : 'Accept-Encoding';
   if (req.headers['if-none-match'] === etag) {
-    res.writeHead(304, { ...SECURITY_HEADERS, 'ETag': etag, 'Cache-Control': cacheControl, 'Vary': 'Accept-Encoding' });
+    res.writeHead(304, { ...SECURITY_HEADERS, 'ETag': etag, 'Cache-Control': cacheControl, 'Vary': vary });
     return res.end();
   }
 
   let body = await fs.readFile(target);
+  if (isIndex) {
+    const proto = req.socket?.encrypted || req.headers['x-forwarded-proto'] === 'https' ? 'https' : 'http';
+    const origin = `${proto}://${req.headers.host || 'localhost'}`;
+    body = Buffer.from(body.toString('utf8').replaceAll('__MM_ORIGIN__', origin));
+  }
   let encoding = null;
-  if (body.length > 1024 && /^(?:text\/|application\/(?:javascript|json|manifest\+json)|image\/svg\+xml)/.test(type)) {
+  if (!isIndex && body.length > 1024 && /^(?:text\/|application\/(?:javascript|json|manifest\+json)|image\/svg\+xml)/.test(type)) {
     const compressed = compressionOf(target, body, stat);
     if (acceptsEncoding(req, 'br')) { body = compressed.br; encoding = 'br'; }
     else if (acceptsEncoding(req, 'gzip')) { body = compressed.gzip; encoding = 'gzip'; }
@@ -435,7 +513,7 @@ async function serveStatic(pathname, req, res) {
     'Cache-Control': cacheControl,
     'ETag': etag,
     'Last-Modified': stat.mtime.toUTCString(),
-    'Vary': 'Accept-Encoding',
+    'Vary': vary,
   };
   if (encoding) headers['Content-Encoding'] = encoding;
   res.writeHead(200, { ...headers, 'Content-Length': body.length });
@@ -471,7 +549,7 @@ async function handleHttp(req, res) {
     if (p === '/api/vote' && req.method === 'POST') return await handleVote(req, res);
     if (p === '/api/lobbies' && req.method === 'GET') {
       return json(res, 200, [...lobbyMeta.values()]
-        .filter((m) => m.public && !m.started && rooms.get(m.code)?.size)
+        .filter((m) => m.public && !m.started && rooms.get(m.code)?.size > 0 && rooms.get(m.code).size < m.max)
         .map((m) => ({ code: m.code, name: m.name, players: rooms.get(m.code).size, max: m.max })));
     }
     if (p === '/api/upload' && req.method === 'POST') return await handleUpload(req, res);
@@ -479,6 +557,7 @@ async function handleHttp(req, res) {
     if (p === '/api/login' && req.method === 'POST') return await handleLogin(req, res);
     if (p === '/api/logout' && req.method === 'POST') return await handleLogout(req, res);
     if (p === '/api/me' && req.method === 'GET') return await handleMe(req, res);
+    if (p === '/api/account' && req.method === 'DELETE') return await handleDeleteAccount(req, res);
     const delMatch = p.match(/^\/api\/library\/([^/]+)$/);
     if (delMatch && req.method === 'DELETE') return await handleDelete(req, res, delMatch[1]);
     if (p.startsWith('/uploads/') && (req.method === 'GET' || req.method === 'HEAD')) return await serveUpload(p.slice('/uploads/'.length), req, res);
@@ -521,8 +600,8 @@ function broadcastText(code, text) {
 }
 function broadcastJson(code, obj) { broadcastText(code, JSON.stringify(obj)); }
 
-const PLAYER_TYPES = new Set(['submit', 'vote', 'ownpack']);
-const CONTROL_TYPES = new Set(['start', 'turn', 'templates', 'voting-start', 'vote-next', 'result', 'final', 'abort', 'maxplayers']);
+const PLAYER_TYPES = new Set(['submit', 'vote', 'ownpack', 'reroll', 'resumed']);
+const CONTROL_TYPES = new Set(['start', 'turn', 'state', 'templates', 'voting-start', 'vote-next', 'result', 'rerolled', 'final', 'abort', 'maxplayers']);
 const SERVER_TYPES = new Set(['roster', 'joined', 'left', 'rejected']);
 
 function relayMessage(sock, payload) {
@@ -551,14 +630,18 @@ function relayMessage(sock, payload) {
     msg.hostId = sock.selfId;
     // Sobald eine Partie startet, verschwindet die Lobby aus der offenen Liste und
     // neue Spieler:innen werden abgewiesen – die Runde läuft bereits.
+    meta.publicBefore = !!meta.public;
     meta.public = false;
     meta.started = true;
   }
   // Nach dem Finale ist die Partie vorbei: ein Rematch darf wieder starten.
   if (msg.type === 'final' && meta) meta.started = false;
-  if (msg.type === 'abort' && meta) meta.started = false;
-  // Turn-Nachrichten betreffen genau eine Person – nicht an den ganzen Raum senden.
-  if (msg.type === 'turn') {
+  if (msg.type === 'abort' && meta) {
+    meta.started = false;
+    meta.public = !!meta.publicBefore; // Lobby wieder sichtbar, wenn sie es vorher war
+  }
+  // Turn-/State-Nachrichten betreffen genau eine Person – nicht an den ganzen Raum senden.
+  if (msg.type === 'turn' || msg.type === 'state' || msg.type === 'rerolled') {
     const target = room && [...room].find((s) => s.selfId === msg.playerId);
     if (target) { try { target.ws.write(encodeFrame(JSON.stringify(msg))); } catch {} }
     return;
@@ -649,6 +732,7 @@ function leaveRoom(sock) {
     // In der Lobby übernimmt die nächste Person; während einer laufenden Partie
     // bleibt die Host-ID stabil, damit ein Reconnect die Spielleitung zurückbekommt.
     if (meta.hostId === sock.selfId && !meta.started) {
+      meta.lastHostId = sock.selfId;
       meta.hostId = [...room][0]?.selfId || null;
     }
   }
@@ -687,9 +771,14 @@ server.on('upgrade', (req, socket) => {
   const selfId = String(u.searchParams.get('self') || crypto.randomUUID()).slice(0, 48);
   const token = String(u.searchParams.get('token') || '').slice(0, 64);
 
+  const isCreate = u.searchParams.get('create') === '1';
+  if (isCreate && !rateLimit(req, 'wscreate')) {
+    try { socket.end(encodeFrame(JSON.stringify({ type: 'rejected', reason: 'rate' }))); } catch { socket.destroy(); }
+    return; // kein Raum/Meta anlegen
+  }
+
   let room = rooms.get(code) || new Set();
   rooms.set(code, room);
-  const isCreate = u.searchParams.get('create') === '1';
   let meta = lobbyMeta.get(code);
   if (!meta) {
     if (!isCreate) {
@@ -706,18 +795,28 @@ server.on('upgrade', (req, socket) => {
       hostId: selfId,
       max: Math.max(2, Math.min(30, Number(u.searchParams.get('max')) || 12)),
       started: false,
+      lastHostId: null,
       known: new Map(), // selfId -> Reconnect-Token (nicht an andere Clients geleakt)
     };
     lobbyMeta.set(code, meta);
-  } else if (isCreate && meta.hostId !== selfId) {
-    // Zufällig denselben Code erwischt (oder fremde Lobby): nicht kapern.
-    try { socket.end(encodeFrame(JSON.stringify({ type: 'rejected', reason: 'taken' }))); } catch { socket.destroy(); }
-    return;
-  }
-  const knownToken = meta.known.get(selfId);
-  if (knownToken !== undefined && knownToken !== token) {
-    try { socket.end(encodeFrame(JSON.stringify({ type: 'rejected', reason: 'conflict' }))); } catch { socket.destroy(); }
-    return;
+  } else {
+    const knownToken = meta.known.get(selfId);
+    const isKnown = knownToken !== undefined && knownToken === token;
+    // Ein kurzzeitig verdrängter Host darf seine Lobby mit gültigem Token zurückholen.
+    const canReclaimHost = isCreate && isKnown && !meta.started && meta.hostId !== selfId && meta.lastHostId === selfId;
+    if (isCreate && meta.hostId !== selfId && !canReclaimHost) {
+      // Zufällig denselben Code erwischt (oder fremde Lobby): nicht kapern.
+      try { socket.end(encodeFrame(JSON.stringify({ type: 'rejected', reason: 'taken' }))); } catch { socket.destroy(); }
+      return;
+    }
+    if (knownToken !== undefined && knownToken !== token) {
+      try { socket.end(encodeFrame(JSON.stringify({ type: 'rejected', reason: 'conflict' }))); } catch { socket.destroy(); }
+      return;
+    }
+    if (canReclaimHost) {
+      meta.hostId = selfId;
+      meta.lastHostId = null;
+    }
   }
   // Namen im Raum eindeutig halten; ein Reconnect behält seinen alten Namen.
   const previous = [...room].find((s) => s.selfId === selfId);
@@ -759,8 +858,8 @@ server.on('upgrade', (req, socket) => {
 
   // Neue Verbindung bekommt zuerst den kompletten Raum-Bestand (Reihenfolge = Beitrittsreihenfolge)
   const roster = [...room].map((s) => ({ selfId: s.selfId, name: s.name }));
-  try { sock.ws.write(encodeFrame(JSON.stringify({ type: 'roster', players: roster, hostId: meta.hostId, max: meta.max }))); } catch {}
-  broadcastJson(code, { type: 'joined', selfId, name, hostId: meta.hostId, max: meta.max });
+  try { sock.ws.write(encodeFrame(JSON.stringify({ type: 'roster', players: roster, hostId: meta.hostId, max: meta.max, started: !!meta.started }))); } catch {}
+  broadcastJson(code, { type: 'joined', selfId, name, hostId: meta.hostId, max: meta.max, started: !!meta.started });
 
   socket.setNoDelay(true);
   socket.setTimeout(0);
@@ -780,6 +879,7 @@ server.on('upgrade', (req, socket) => {
 setInterval(() => {
   const now = Date.now();
   for (const [token, session] of sessions) if (session.expires < now) sessions.delete(token);
+  for (const [key, entry] of rateBuckets) if (entry.reset < now) rateBuckets.delete(key);
   for (const room of rooms.values()) {
     for (const s of room) {
       if (now - s.lastSeen > 75000) { try { s.ws.destroy(); } catch {} continue; }

@@ -107,14 +107,11 @@ export function openPacks() {
   );
   const dzInput = el('input', { type: 'file', accept: 'image/*', multiple: true, hidden: true });
   const packSelect = el('select', { id: 'packs-target', 'aria-label': t('pakete.targetPack') });
-  // Privatsphäre-Default: erst lokal speichern; Teilen muss bewusst angehakt werden.
-  const sharedCheck = el('input', { type: 'checkbox', checked: false, disabled: !ServerAPI.available });
   const newPackBtn = el('button', { class: 'btn btn-primary', type: 'button', onclick: () => newPack() }, '＋ ' + t('pakete.newPack'));
 
   const uploadCard = el('div', { class: 'card packs-upload' },
     el('div', { class: 'fieldrow' },
       el('div', { class: 'grow' }, el('label', { for: 'packs-target' }, t('pakete.targetPack')), packSelect),
-      el('label', { class: 'packs-shared' }, sharedCheck, el('span', {}, t('pakete.uploadShared'))),
       newPackBtn,
     ),
     dropzone, dzInput,
@@ -125,10 +122,19 @@ export function openPacks() {
     '☁️ ' + t('pakete.serverDrop'),
   );
   const serverInput = el('input', { type: 'file', accept: 'image/*', multiple: true, hidden: true });
+  const sharedRadio = el('input', { type: 'radio', name: 'server-visibility', value: 'shared', checked: true });
+  const privateRadio = el('input', { type: 'radio', name: 'server-visibility', value: 'private', disabled: !ServerAPI.user });
+  const privateHint = el('p', { class: 'packs-sub' }, t('pakete.privateNeedAccount'));
+  privateHint.hidden = !!ServerAPI.user;
   const serverUploadCard = el('div', { class: 'card packs-upload server-upload' },
     el('h2', {}, '🌐 ' + t('pakete.serverUpload')),
     el('p', { class: 'packs-sub' }, t('pakete.serverUploadLead')),
     el('p', { class: 'packs-sub server-upload-hint' }, t('pakete.serverUploadHint')),
+    el('div', { class: 'fieldrow' },
+      el('label', { class: 'packs-shared' }, sharedRadio, el('span', {}, t('pakete.shared'))),
+      el('label', { class: 'packs-shared' }, privateRadio, el('span', {}, t('pakete.private'))),
+    ),
+    privateHint,
     serverDropzone, serverInput,
   );
   let serverUploading = false;
@@ -140,6 +146,8 @@ export function openPacks() {
     serverDropzone.setAttribute('aria-disabled', String(busy));
     serverDropzone.tabIndex = busy ? -1 : 0;
     serverInput.disabled = busy;
+    sharedRadio.disabled = busy;
+    privateRadio.disabled = busy || !ServerAPI.user;
   }
 
   async function uploadDirectToServer(fileList) {
@@ -148,6 +156,7 @@ export function openPacks() {
     if (!files.length) { toast('⚠️ ' + t('pakete.uploadNoImages')); return; }
     setServerBusy(true);
     serverInput.value = '';
+    const shared = sharedRadio.checked || !ServerAPI.user;
     toast(t('pakete.serverUploading', { n: files.length }), 60000);
     let ok = 0;
     let failed = 0;
@@ -175,7 +184,7 @@ export function openPacks() {
         const id = uid('tpl');
         const name = file.name.replace(/\.[^.]+$/, '') || t('pakete.serverUpload');
         try {
-          await ServerAPI.upload({ id, name, blob: file, mime: file.type || 'image/png', shared: true });
+          await ServerAPI.upload({ id, name, blob: file, mime: file.type || 'image/png', shared });
           ok++;
         } catch (e) {
           console.error(e);
@@ -217,7 +226,6 @@ export function openPacks() {
     dropzone.tabIndex = busy ? -1 : 0;
     dzInput.disabled = busy;
     packSelect.disabled = busy;
-    sharedCheck.disabled = busy || !ServerAPI.available;
     newPackBtn.disabled = busy;
     listWrap.querySelectorAll('[data-upload]').forEach((b) => { b.disabled = busy; });
   }
@@ -228,14 +236,12 @@ export function openPacks() {
     if (!files.length) { toast('⚠️ ' + t('pakete.uploadNoImages')); return; }
     if (!packs.length) { toast('⚠️ ' + t('pakete.uploadNeedPack')); return; }
     const packId = packs.some((p) => p.id === packSelect.value) ? packSelect.value : packs[0].id;
-    const shared = !!sharedCheck.checked && ServerAPI.available;
 
     setBusy(true);
     toast(t('pakete.uploading', { n: files.length }), 60000);
     try {
-      const res = await Packs.uploadFiles(files, packId, { shared });
-      if (res.failed?.length) toast('⚠️ ' + t('pakete.uploadSharedFailed', { n: res.failed.length }));
-      else toast(t('pakete.uploaded', { n: res.length }));
+      const res = await Packs.uploadFiles(files, packId);
+      toast(t('pakete.uploaded', { n: res.length }));
     } catch (e) {
       console.error(e);
       toast('⚠️ ' + t('pakete.uploadFailed'));
@@ -330,18 +336,79 @@ export function openPacks() {
     const body = el('div', { class: 'account-body' });
     if (!ServerAPI.available) { body.append(el('p', { style: 'color:var(--muted)' }, t('account.needserver'))); }
     else if (!info) {
-      const email = el('input', { type: 'email', name: 'email', autocomplete: 'email', spellcheck: false, placeholder: 'you@example.com…' });
-      const pw = el('input', { type: 'password', name: 'password', autocomplete: 'new-password', minlength: 8 });
-      const act = async (fn) => { try { await fn.call(ServerAPI, email.value.trim(), pw.value); refresh(); } catch (e) { toast('⚠️ ' + e.message); } };
+      let mode = 'login';
+      let busy = false;
+      const email = el('input', { id: 'account-email', type: 'email', name: 'email', autocomplete: 'username', spellcheck: false, placeholder: 'you@example.com…' });
+      const pw = el('input', { id: 'account-password', type: 'password', name: 'password', autocomplete: 'current-password', minlength: 8 });
+      const errorEl = el('p', { class: 'panel-note', role: 'alert', hidden: true, style: 'color:var(--ink);font-weight:800' });
+      const submit = el('button', { class: 'btn btn-primary', type: 'submit' }, t('account.login'));
+      const loginTab = el('button', { class: 'btn btn-sm', type: 'button', 'aria-pressed': 'true' }, t('account.login'));
+      const registerTab = el('button', { class: 'btn btn-sm', type: 'button', 'aria-pressed': 'false' }, t('account.register'));
+      const tabs = el('div', { role: 'group', style: 'display:flex;gap:8px;margin:10px 0' }, loginTab, registerTab);
+      const setMode = (next) => {
+        mode = next;
+        loginTab.setAttribute('aria-pressed', String(mode === 'login'));
+        registerTab.setAttribute('aria-pressed', String(mode === 'register'));
+        submit.textContent = t(mode === 'login' ? 'account.login' : 'account.register');
+        pw.autocomplete = mode === 'login' ? 'current-password' : 'new-password';
+        errorEl.hidden = true;
+      };
+      const errorKey = (e) => ({
+        email_taken: 'account.emailTaken',
+        bad_credentials: 'account.badLogin',
+        invalid_email: 'account.emailBad',
+        password_short: 'account.pwShort',
+        rate_limited: 'account.rateLimited',
+      }[e.code] || null);
+      const onSubmit = async (e) => {
+        e.preventDefault();
+        if (busy) return;
+        const emailValue = email.value.trim();
+        if (!emailValue) {
+          errorEl.textContent = t('account.emailBad');
+          errorEl.hidden = false;
+          email.focus();
+          return;
+        }
+        if (mode === 'register' && pw.value.length < 8) {
+          errorEl.textContent = t('account.pwShort');
+          errorEl.hidden = false;
+          pw.focus();
+          return;
+        }
+        busy = true;
+        errorEl.hidden = true;
+        const label = submit.textContent;
+        submit.disabled = true;
+        submit.textContent = label + ' …';
+        try {
+          if (mode === 'login') await ServerAPI.login(emailValue, pw.value);
+          else await ServerAPI.register(emailValue, pw.value);
+          await refresh();
+        } catch (err) {
+          const key = errorKey(err);
+          errorEl.textContent = key ? t(key) : t('account.needserver');
+          errorEl.hidden = false;
+          if (err.code === 'email_taken' || err.code === 'invalid_email') email.focus();
+          else pw.focus();
+        } finally {
+          busy = false;
+          submit.disabled = false;
+          submit.textContent = label;
+        }
+      };
+      loginTab.addEventListener('click', () => setMode('login'));
+      registerTab.addEventListener('click', () => setMode('register'));
       body.append(
         el('p', { style: 'color:var(--muted)' }, t('account.lead')),
-        el('div', { class: 'fieldrow' },
-          el('div', { class: 'grow' }, el('label', {}, t('account.email')), email),
-          el('div', { class: 'grow' }, el('label', {}, t('account.password')), pw),
-        ),
-        el('div', { style: 'display:flex;gap:10px;flex-wrap:wrap' },
-          el('button', { class: 'btn btn-primary', type: 'button', onclick: () => act(ServerAPI.register) }, t('account.register')),
-          el('button', { class: 'btn', type: 'button', onclick: () => act(ServerAPI.login) }, t('account.login')),
+        tabs,
+        el('form', { onsubmit: onSubmit },
+          el('div', { class: 'fieldrow' },
+            el('div', { class: 'grow' }, el('label', { for: 'account-email' }, t('account.email')), email),
+            el('div', { class: 'grow' }, el('label', { for: 'account-password' }, t('account.password')), pw),
+          ),
+          errorEl,
+          el('div', { style: 'display:flex;gap:10px;flex-wrap:wrap' }, submit),
         ),
       );
     } else {
@@ -357,6 +424,14 @@ export function openPacks() {
         ),
         el('div', { style: 'display:flex;gap:10px;flex-wrap:wrap' },
           el('button', { class: 'btn btn-red', type: 'button', onclick: async () => { await ServerAPI.logout(); refresh(); } }, t('account.logout')),
+          el('button', {
+            class: 'btn btn-red', type: 'button',
+            onclick: async () => {
+              if (!(await confirmModal(t('account.deleteConfirm'), t('account.delete')))) return;
+              try { await ServerAPI.deleteAccount(); await refresh(); toast(t('account.deleted')); }
+              catch { toast('⚠️ ' + t('account.deleteFailed')); }
+            },
+          }, t('account.delete')),
         ),
       );
     }
@@ -493,6 +568,7 @@ export function openPacks() {
         el('div', { class: 'server-name', title: item.name },
           el('span', { class: 'server-name-text' }, item.name),
           item.own ? el('span', { class: 'badge-own' }, t('pakete.own')) : null,
+          !item.public ? el('span', { class: 'badge-own' }, t('pakete.privateBadge')) : null,
         ),
         (voteBtn || removeBtn)
           ? el('div', { class: 'server-actions' }, voteBtn, removeBtn)
@@ -569,6 +645,9 @@ export function openPacks() {
       toast('⚠️ ' + t('pakete.loadFailed'));
     }
     fillPackSelect();
+    privateRadio.disabled = !ServerAPI.user;
+    if (!ServerAPI.user) sharedRadio.checked = true;
+    privateHint.hidden = !!ServerAPI.user;
     accountHost.replaceChildren(accountSection(meInfo));
     drawPacks();
     drawServer();

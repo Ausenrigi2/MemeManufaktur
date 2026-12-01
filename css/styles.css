@@ -19,8 +19,8 @@
   --card: #fffdf8;
   --input: #f2eefc;
   --line: #2a1d5e;
-  --blue: #4d7cff;       /* Links, aktive Navi */
-  --blue-deep: #3558cc;
+  --blue: #3558cc;       /* Links, aktive Navi (AA auf hellen Karten) */
+  --blue-deep: #243f99;
   --green: #21c97b;      /* Online, Erfolg, Timer */
   --yellow: #ffc63f;     /* Auszeichnung, Primär-Aktion */
   --red: #ff5d6c;        /* Gefahr */
@@ -104,13 +104,11 @@ code { font-family: ui-monospace, 'SF Mono', Menlo, Consolas, monospace; }
 .card, .play-card, .lobby-row, .chip, .mode-card, .how-step, .tpl-bar,
 .stage, .server-tpl, .tpl-tile, .layer-item, .vbtn, .result-row, .final-row { color: var(--ink); }
 
-:focus-visible { outline: 3px solid var(--yellow); outline-offset: 3px; border-radius: 8px; }
-
 /* ============ Layout ============ */
 .wrap { max-width: 1160px; margin: 0 auto; padding: 0 20px; }
 #app > .wrap > h1:first-child { margin-top: 34px; }
 .wrap > h1:first-child, .studio-page > h1 {
-  color: var(--orange); text-transform: uppercase;
+  color: var(--on-bg); text-transform: uppercase;
   -webkit-text-stroke: 4px #fff; paint-order: stroke fill;
   text-shadow: 0 6px 0 rgba(40, 20, 90, 0.35);
 }
@@ -165,8 +163,8 @@ footer .wrap { display: flex; justify-content: space-between; gap: 12px; padding
 .btn:active { transform: translateY(2px); box-shadow: 0 1px 0 var(--outline); }
 .btn-primary { background: var(--yellow); color: var(--on-accent); }
 .btn-blue { background: var(--blue); color: #fff; }
-.btn-green { background: var(--green); color: #fff; }
-.btn-red { background: var(--red); color: #fff; }
+.btn-green { background: var(--green); color: var(--ink); }
+.btn-red { background: var(--red); color: var(--ink); }
 .btn-sm { padding: 5px 12px; font-size: 0.85rem; box-shadow: 0 3px 0 var(--outline); }
 .btn-icon { padding: 6px 9px; line-height: 1; }
 .btn[disabled] { opacity: 0.45; pointer-events: none; box-shadow: none; }
@@ -247,7 +245,7 @@ select { cursor: pointer; }
 }
 .play-card:hover { transform: translateY(-7px) rotate(-0.4deg); box-shadow: 0 18px 0 rgba(40, 20, 90, 0.35), 0 28px 50px rgba(25, 12, 70, 0.32); }
 .play-card:active { transform: translateY(1px); box-shadow: 0 6px 0 rgba(40, 20, 90, 0.35); }
-.play-card:focus-visible { outline: 4px solid var(--yellow); outline-offset: 4px; }
+.play-card:focus-visible { outline: 4px solid #fff; outline-offset: 3px; box-shadow: 0 0 0 7px var(--ink); }
 .play-card.quick { background: linear-gradient(165deg, #ffb022 0%, #ff6b35 52%, #f03e4d 100%); }
 .play-card.private { background: linear-gradient(165deg, #54e39a 0%, #1fca78 55%, #11a862 100%); }
 .play-card.studio { background: linear-gradient(165deg, #8f7bff 0%, #6b56e8 55%, #4e6df0 100%); }
@@ -264,7 +262,7 @@ select { cursor: pointer; }
 .pc-copy {
   position: relative; z-index: 2; display: flex; flex-direction: column; align-items: center;
   padding: 18px 18px 22px;
-  background: linear-gradient(180deg, transparent 0%, rgba(40, 20, 90, 0.22) 100%);
+  background: linear-gradient(180deg, rgba(40, 20, 90, 0.35) 0%, rgba(40, 20, 90, 0.7) 100%);
 }
 .pc-title {
   display: block; font-family: var(--font-display); font-size: clamp(2rem, 2.9vw, 2.8rem);
@@ -334,7 +332,7 @@ select { cursor: pointer; }
   display: inline-flex; align-items: center; gap: 8px; border: var(--border); border-radius: 999px;
   padding: 5px 14px; background: #fff; font-weight: 800; font-size: 0.9rem; box-shadow: var(--shadow-sm);
 }
-.chip button { border: 0; background: var(--red); color: #fff; width: 22px; height: 22px; border-radius: 50%; cursor: pointer; font-weight: 900; }
+.chip button { border: 0; background: var(--red); color: var(--ink); width: 22px; height: 22px; border-radius: 50%; cursor: pointer; font-weight: 900; }
 
 /* ============ Studio ============ */
 .studio-grid { display: grid; grid-template-columns: 360px 1fr; gap: 24px; align-items: start; padding-top: 18px; }
@@ -378,9 +376,9 @@ select { cursor: pointer; }
 .pack-thumb button {
   position: absolute; top: 5px; right: 5px; z-index: 2;
   width: 30px; height: 30px; border: var(--border); border-radius: 9px;
-  background: var(--red); color: #fff; font-weight: 900; font-size: 14px; cursor: pointer; line-height: 1;
+  background: var(--red); color: var(--ink); font-weight: 900; font-size: 14px; cursor: pointer; line-height: 1;
 }
-.pack-thumb button.edit { top: auto; bottom: 5px; background: var(--ink); }
+.pack-thumb button.edit { top: auto; bottom: 5px; background: var(--ink); color: #fff; }
 .pack-actions { display: flex; gap: 8px; flex-wrap: wrap; }
 .dropzone {
   border: 3px dashed var(--ink); border-radius: var(--radius); padding: 26px; text-align: center;
@@ -483,7 +481,7 @@ select { cursor: pointer; }
 .account[open] summary { margin-bottom: 14px; }
 .account-body { color: var(--ink); }
 .vote { font-variant-numeric: tabular-nums; }
-.server-tpl button[aria-pressed="true"] { background: var(--pink); border-color: var(--pink); color: #fff; }
+.server-tpl button[aria-pressed="true"] { background: var(--pink); border-color: var(--pink); color: var(--ink); }
 .quota { display: flex; align-items: center; gap: 12px; font-weight: 800; font-size: 0.9rem; margin: 14px 0; flex-wrap: wrap; }
 .quota-track { flex: 1; min-width: 140px; height: 14px; border: var(--border); border-radius: 999px; background: #fff; overflow: hidden; }
 .quota-track i { display: block; height: 100%; background: var(--green); }
@@ -516,10 +514,24 @@ select { cursor: pointer; }
   .pc-desc { max-width: 100%; }
   .card { padding: 18px; }
   .btn { padding: 9px 16px; }
-  .join-code input { max-width: 90px; }
+  .join-code input { max-width: 120px; }
   .studio-grid { gap: 16px; }
   .stage { padding: 10px; }
   .lobby-row { font-size: 0.82rem; }
+}
+
+/* Nach den Komponenten-Regeln, damit der Ring nicht von .btn-Schatten überschrieben wird. */
+:focus-visible {
+  outline: 3px solid var(--card);
+  outline-offset: 2px;
+  box-shadow: 0 0 0 5px var(--ink);
+  border-radius: 8px;
+}
+
+@media (pointer: coarse) {
+  .btn, .btn-sm, .btn-icon, .vbtn, .topnav a, .langswitch button, .pack-thumb button { min-height: 44px; }
+  .btn-icon, .pack-thumb button { min-width: 44px; }
+  input[type="text"], input[type="search"], input[type="email"], input[type="password"], input[type="number"], select, input[type="color"] { min-height: 44px; }
 }
 
 @media (prefers-reduced-motion: reduce) {
